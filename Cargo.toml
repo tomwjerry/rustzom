@@ -1,0 +1,10 @@
+[workspace]
+members = ["nel", "server/ryzom_admin_service"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[profile.release]
+panic = "abort"
