@@ -9,7 +9,6 @@
 using namespace NLMISC;
 using namespace NLNET;
 
-extern void aes_forceLink();
 extern void aesclient_forceLink();
 
 class RustAdminService final : public IService
@@ -17,8 +16,7 @@ class RustAdminService final : public IService
 public:
     RustAdminService()
     {
-        // The AS factory is defined in admin.cpp. Pull in the legacy AES roles.
-        aes_forceLink();
+        // The AS and AES factories are compiled into this executable.
         aesclient_forceLink();
     }
 

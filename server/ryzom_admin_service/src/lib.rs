@@ -6,6 +6,9 @@
 mod graph;
 mod state;
 
+// Expose the executor ABI in the same static library used by the NeL launcher.
+pub use admin_executor_service as executor;
+
 use graph::{GraphPoint, Graphs};
 use nel::{Bytes, TextSink, emit_text};
 use state::{Autostart, Coordinator, ServiceStatus};

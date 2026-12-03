@@ -1,5 +1,15 @@
 [workspace]
-members = ["nel", "server/ryzom_admin_service"]
+members = [
+    "common",
+    "common/mysql",
+    "nel",
+    "server/admin_executor_service",
+    "server/backup_service",
+    "server/logger_service",
+    "server/mail_forum_service",
+    "server/ryzom_admin_service",
+    "server/shard_unifier_service",
+]
 resolver = "2"
 
 [workspace.package]

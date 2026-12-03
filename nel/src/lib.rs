@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+pub mod wire;
+
 use std::{ffi::c_void, slice};
 
 /// A borrowed NeL string, including strings containing non-UTF-8 bytes.

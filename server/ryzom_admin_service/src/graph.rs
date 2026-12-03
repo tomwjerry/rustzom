@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Based on as_module.cpp, Copyright (C) 2010 Winch Gate Property Limited.
 
-use crate::state::atomic_write;
+use ryzom_common::atomic_write;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs::File,

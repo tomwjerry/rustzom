@@ -8,4 +8,6 @@ license.workspace = true
 crate-type = ["staticlib"]
 
 [dependencies]
+admin_executor_service = { path = "../admin_executor_service" }
 nel = { path = "../../nel" }
+ryzom-common = { path = "../../common" }

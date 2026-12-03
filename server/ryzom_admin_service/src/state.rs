@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Based on as_module.cpp, Copyright (C) 2010 Winch Gate Property Limited.
 
+use ryzom_common::{atomic_write, first_word};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    fs::{self, OpenOptions},
     io::{self, Write},
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 const REPORT_WARNING_DELAY: u32 = 5;
@@ -193,40 +192,6 @@ impl Coordinator {
         });
         disconnected
     }
-}
-
-// Mirrors NeL CSString::firstWord as used by the legacy state reader.
-fn first_word<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let start = input.iter().position(|byte| !byte.is_ascii_whitespace())?;
-    let input_bytes = &input[start..];
-    let end = input_bytes
-        .iter()
-        .position(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
-        .unwrap_or(input_bytes.len())
-        .max(1);
-    let (word, remaining) = input_bytes.split_at(end);
-    *input = remaining;
-    Some(word)
-}
-
-pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let (temp, mut file) = loop {
-        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), id));
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => break (temp, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let written = file.write_all(data).and_then(|()| file.sync_all());
-    drop(file);
-    let result = written.and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
 }
 
 #[cfg(test)]

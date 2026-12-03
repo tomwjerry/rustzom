@@ -56,6 +56,24 @@ function Read-VectorResponse($Stream, [uint32] $Sequence, [string] $Message, [st
     } finally { $reply.Dispose() }
 }
 
+function Read-CommandResponse($Stream, [uint32] $Sequence, [string] $Message, [string[]] $Strings) {
+    $reply = Invoke-WebRequestFrame $Stream $Sequence $Message $Strings
+    try {
+        return ,@((Read-NelString $reply), (Read-NelString $reply), (Read-NelString $reply))
+    } finally { $reply.Dispose() }
+}
+
+function Wait-ForRunnerControl([string] $Path, [string] $Expected) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        if ([IO.File]::Exists($Path) -and [IO.File]::ReadAllText($Path) -ceq $Expected) {
+            return $Expected
+        }
+        Start-Sleep -Milliseconds 50
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Expected $Expected in $Path"
+}
+
 function Invoke-Smoke([string] $Path, [string] $Label) {
     $exe = (Resolve-Path -LiteralPath $Path).Path
     $directory = New-Item -ItemType Directory -Path (Join-Path $ScratchDirectory "$Label-$([guid]::NewGuid())")
@@ -114,18 +132,10 @@ StartCommands = {
             ($states[0].Split("`t") | Select-Object -First 5) -join "`t"
         } else { '' }
         $graph = Read-VectorResponse $stream ($sequence++) GHRGI @('missing.metric')
-        $reply = Invoke-WebRequestFrame $stream ($sequence++) SCMD @('missing', 'displayVersion')
-        try {
-            $unknown = @((Read-NelString $reply), (Read-NelString $reply), (Read-NelString $reply))
-        } finally { $reply.Dispose() }
-        $reply = Invoke-WebRequestFrame $stream ($sequence++) SCMD @('sample_service', 'displayVersion')
-        try {
-            $routed = @((Read-NelString $reply), (Read-NelString $reply), (Read-NelString $reply))
-        } finally { $reply.Dispose() }
-        $reply = Invoke-WebRequestFrame $stream ($sequence++) GCMD @('setShardStartMode sample on')
-        try {
-            if ((Read-NelString $reply) -cne 'CMDR') { throw 'Unexpected shard order command response' }
-        } finally { $reply.Dispose() }
+        $unknown = Read-CommandResponse $stream ($sequence++) SCMD @('missing', 'displayVersion')
+        $routed = Read-CommandResponse $stream ($sequence++) SCMD @('sample_service', 'displayVersion')
+        $orderReply = Read-CommandResponse $stream ($sequence++) GCMD @('setShardStartMode sample on')
+        if ($orderReply[0] -cne 'CMDR') { throw 'Unexpected shard order command response' }
         $after = Read-VectorResponse $stream ($sequence++) GSO
         $deadline = [DateTime]::UtcNow.AddSeconds(4)
         do {
@@ -146,6 +156,46 @@ StartCommands = {
             $persisted -cne $expected) {
             throw "Unexpected responses in $Label. Logs in ${directory}: $($result | ConvertTo-Json -Compress)"
         }
+
+        # Simulate the runner with files only. The test service has no process or PID.
+        $runner = Join-Path $directory.FullName 'sample_service'
+        $control = Join-Path $runner 'sample_service.launch_ctrl'
+        $activated = Read-CommandResponse $stream ($sequence++) CCMD @('sample_service', 'activateService')
+        if ($activated[0] -cne 'CMDR' -or $activated[2] -cnotmatch "Service 'sample_service' activated") {
+            throw "Could not activate the test service. Logs in $directory"
+        }
+        $null = Read-CommandResponse $stream ($sequence++) GCMD @('setShardStartMode observed on')
+        $result.launch = Wait-ForRunnerControl $control 'LAUNCH'
+        [IO.File]::WriteAllText((Join-Path $runner 'sample_service.state'), 'RUNNING')
+        [IO.File]::WriteAllText((Join-Path $runner 'sample_service.start_count'), '9')
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            $runnerRows = Read-VectorResponse $stream ($sequence++) GS
+            $runnerStatus = $runnerRows -join ''
+            if ($runnerStatus -cmatch 'RunningState=rs_running' -and $runnerStatus -cmatch 'StartCounter=9 9 9') { break }
+            Start-Sleep -Milliseconds 50
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($runnerStatus -cnotmatch 'RunningState=rs_running' -or $runnerStatus -cnotmatch 'StartCounter=9 9 9') {
+            throw "Missing runner state or counter for $Label. Logs in ${directory}: $runnerStatus"
+        }
+        $result.runner = 'rs_running, 9 9 9'
+        $deactivated = Read-CommandResponse $stream ($sequence++) CCMD @('sample_service', 'deactivateService')
+        if ($deactivated[0] -cne 'CMDR' -or $deactivated[2] -cnotmatch "Service 'sample_service' deactivated") {
+            throw "Could not deactivate the test service. Logs in $directory"
+        }
+        $result.stop = Wait-ForRunnerControl $control 'STOP'
+        $executorOrders = Join-Path $directory.FullName 'aes_state.txt'
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            $savedOrders = [IO.File]::ReadAllText($executorOrders)
+            if ($savedOrders -cmatch 'ServiceState sample_service ro_deactivated') { break }
+            Start-Sleep -Milliseconds 50
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($savedOrders -cnotmatch 'ShardOrders observed so_autostart_on' -or
+            $savedOrders -cnotmatch 'ServiceState sample_service ro_deactivated') {
+            throw "Executor orders were not persisted for $Label. Logs in $directory"
+        }
+        $result.executorOrders = $savedOrders.Replace("`r`n", "`n").Trim()
         return $result
     } finally {
         $client.Dispose()
