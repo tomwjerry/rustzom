@@ -1,0 +1,12 @@
+[package]
+name = "shard_unifier_service"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+nel = { path = "../../nel" }
+ryzom-mysql = { path = "../../common/mysql" }

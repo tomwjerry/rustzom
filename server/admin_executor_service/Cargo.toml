@@ -1,0 +1,9 @@
+[package]
+name = "admin_executor_service"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nel = { path = "../../nel" }
+ryzom-common = { path = "../../common" }
