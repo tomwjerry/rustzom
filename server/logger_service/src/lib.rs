@@ -2,6 +2,8 @@
 // Based on log_storage.h, Copyright (C) 2010 Winch Gate Property Limited.
 
 mod archive;
+mod read_bridge;
+mod recovery;
 
 use archive::Archive;
 use nel::{Bytes, TextSink, emit_text};
@@ -10,8 +12,14 @@ use std::{
     ffi::c_void,
     fs,
     io::{self, BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
+
+fn archive_path(raw: &[u8]) -> io::Result<&Path> {
+    std::str::from_utf8(raw)
+        .map(Path::new)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
 
 fn archive_stamp(stamp: &[u8]) -> io::Result<&str> {
     let valid = stamp.len() == 19
@@ -36,13 +44,11 @@ fn save(root: &[u8], stamp: &[u8], minutely: bool, wire: &[u8]) -> io::Result<Op
     if archive.is_empty() {
         return Ok(None);
     }
-    let root = std::str::from_utf8(root)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let root = PathBuf::from(root);
+    let root = archive_path(root)?;
     let stamp = archive_stamp(stamp)?;
     let prefix = if minutely { "minutely" } else { "hourly" };
     let path = root.join(format!("{prefix}_{stamp}.binlog"));
-    fs::create_dir_all(&root)?;
+    fs::create_dir_all(root)?;
     stage_write(&path, |file| {
         let mut buffered = BufWriter::new(file);
         archive.write(&mut buffered)?;

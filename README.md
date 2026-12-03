@@ -5,17 +5,17 @@ This workspace ports parts of the Ryzom admin, backup, logger, mail and forum, a
 | Directory | Contents |
 | --- | --- |
 | `nel/` | Shared Rust/C++ byte types and Rust codecs for NeL frames, messages, and binary fields |
-| `common/` | Shared legacy state parsing, atomic file replacement, and filesystem link detection |
+| `common/` | Shared legacy state parsing, atomic file replacement, no-clobber moves, and filesystem link detection |
 | `common/mysql/` | Rust MySQL connections, TLS policy, and buffered and streamed SQL results |
 | `server/ryzom_admin_service/src/` | Service names, shard orders, executor reports, command routing and timeouts, and high-resolution graph history |
 | `server/ryzom_admin_service/native/` | NeL service entry, coordinator factory, callback and gateway adapters, and RRD tool launch |
 | `server/admin_executor_service/src/` | Executor supervision, restart backoff, runner counters, shard shutdown timing, and `aes_state.txt` |
 | `server/admin_executor_service/native/` | Executor factory, NeL proxies and command handlers, runner file I/O, and host process actions |
 | `server/ryzom_admin_service/tests/` | Loopback comparison against the existing C++ executable using an isolated config and dummy executor service |
-| `server/backup_service/src/` | Backup file operations, replacement retries, read mode, peer heartbeat timing, and file-class lookup |
-| `server/backup_service/native/` | NeL service entry, request queue, message serialization, and peer networking |
-| `server/logger_service/src/` | Compact `.binlog` encoding and atomic file publication |
-| `server/logger_service/native/` | Logger module, NeL messaging, rotation scheduling, and access to the existing LQL engine |
+| `server/backup_service/src/` | Backup file operations, request queue, stall state, replacement retries, read mode, peer heartbeat timing, and file-class lookup |
+| `server/backup_service/native/` | NeL service entry, native request and reply adapters, and peer networking |
+| `server/logger_service/src/` | Compact `.binlog` encoding and reading, atomic publication, and checkpoint recovery |
+| `server/logger_service/native/` | Logger module, NeL messaging, rotation scheduling, and decoded archive adapter to the existing LQL engine |
 | `server/mail_forum_service/src/` | Mail and forum sessions, mailbox archives and renames, and incoming-mail polling |
 | `server/mail_forum_service/native/` | NeL service entry, message and command handlers, and startup for the native shard statistics and Hall of Fame code |
 | `server/shard_unifier_service/src/` | Shard access rules, mainland selection, and cross-shard tell routing |
@@ -57,7 +57,9 @@ The default CMake build also produces `build/Debug/ryzom_backup_service.exe`, us
 
 The quickstart’s `bms_master` entry launches the same `ryzom_backup_service.exe`, with reads enabled by `BSReadState = 1`. Its standard service, synchronous-read, and web ports are 43990, 43950, and 43970. The Rust-backed executable accepts the existing backup service configuration.
 
-Rust handles the queued file operations, the read-mode state, heartbeat timing for a configured follower, and exact and wildcard file-class queries. File-class results preserve class order and sort newest first within each class. Tied entries retain input order for exact queries and filename order for wildcard queries. NeL messaging, queue ordering and stall notifications, and web restore still use C++.
+Rust handles file operations, the request queue, stall state and notice payloads, the read-mode state, heartbeat timing for a configured follower, and exact and wildcard file-class queries. File-class results preserve class order and sort newest first within each class. Tied entries retain input order for exact queries and filename order for wildcard queries. NeL messaging and web restore still use C++.
+
+Requests run in arrival order. A retry or major failure holds the front of the queue, and a minor failure drops that request. A major failure stalls the queue and reports the reason to EGS, including EGS peers that connect during the stall. Operators can use `stallShard`, `resumeShard`, `displayFileAccesses`, and `removeFileAccess` as before. Pending synchronous reads are discarded when their connection closes.
 
 The default staged-write mode flushes the replacement before rename. On a replacement error, the request stays at the head of the queue and retries after 100, 200, 400, 800, then 1600 ms. `UseTempFile=0` keeps in-place writes. If a backup is requested for an in-place write, it captures the original bytes before writing. File operations refuse existing symlinks, Windows reparse points, and reserved device names below the configured save root.
 
@@ -65,19 +67,21 @@ The default staged-write mode flushes the replacement before rename. On a replac
 ./server/backup_service/tests/smoke.ps1 -Executable ./build/Debug/ryzom_backup_service.exe -NativeBin ../build_win32/bin/Debug -SheetId ../code/ryzom/tools/server/sabrina_test/sheet_id.bin -ReferenceExecutable ../build_win32/bin/Debug/ryzom_backup_service.exe
 ```
 
-The smoke test checks saves, appends, empty saves, synchronous and asynchronous loads, and deletes with and without an archive. It also checks file-class results, master ping replies, and a follower enabling reads after the test master disconnects. It uses disposable save roots and loopback ports. Rust unit tests cover write backups, filename normalization, Windows sharing violations, in-place mode, read-mode transitions, heartbeat timing, and wildcard matching.
+The smoke test checks saves, appends, empty saves, synchronous and asynchronous loads, and deletes with and without an archive. It also checks file-class results, master ping replies, and a follower enabling reads after the test master disconnects. A separate fixture uses a Windows sharing violation to exercise retries, then causes a major failure and tests EGS stall notices and operator resume. Both fixtures use disposable save roots and loopback ports. Rust unit tests also cover queue ordering and disposal, write backups, filename normalization, read-mode transitions, heartbeat timing, and wildcard matching.
 
 ## Logger service
 
 The quickstart’s `lgs_unifier_01` and `lgs_unifier_02` entries both start `ryzom_logger_service.exe`. The Rust-backed executable is `build/Debug/ryzom_logger_service.exe`. It accepts the existing `logger_service.cfg` and uses the existing `LoggerService` module name. Set `-D RYZOM_BUILD_LOGGER_SERVICE=OFF` to skip this executable.
 
-Rust writes the compact parameter tables and event indexes for minute checkpoints, hourly archives, and the `saveLogs` command. It preserves the binary format and local-time archive filenames. Hourly rotation clears the buffered logs and removes this module’s checkpoints only after the archive commits. NeL IPC, LQL queries, and startup recovery of old checkpoints still run in C++.
+Rust writes the compact parameter tables and event indexes for minute checkpoints, hourly archives, and the `saveLogs` command. It reads and validates archives for `loadLogs` and LQL, including checks on definition indexes, parameter values, and context depth. LQL evaluation and NeL messaging still use C++.
+
+On startup, Rust promotes each complete minute checkpoint to an hourly archive with the original timestamp and bytes. A filename collision preserves both archives under distinct names, and LQL can read multiple archives at that timestamp. Corrupt and unfinished files stay on disk. A checkpoint that could not be moved can be retried on the next start. Hourly rotation clears buffered logs and removes its own checkpoints only after the archive commits.
 
 ```powershell
 ./server/logger_service/tests/smoke.ps1 -Executable ./build/Debug/ryzom_logger_service.exe -NativeBin ../build_win32/bin/Debug -SheetId ../code/ryzom/tools/server/sabrina_test/sheet_id.bin -ReferenceExecutable ../build_win32/bin/Debug/ryzom_logger_service.exe
 ```
 
-The logger smoke test runs the built-in synthetic log generator in isolated directories. It compares the Rust and C++ archives after normalizing the fixture timestamps, then reads the Rust archive with the original logger. Rust unit tests cover typed parameter encodings, context markers, and file naming.
+The logger smoke test compares archives in both directions against the C++ reference and exercises checkpoint recovery, a failed move, and a retry. It also checks that LQL reads two archives at the same timestamp and skips a corrupt archive. Rust unit tests cover typed parameter encodings, context markers, invalid indexes, and file naming.
 
 ## Mail and forum service
 
@@ -101,6 +105,8 @@ Rust combines domain-wide and shard-specific permission rows and chooses a mainl
 
 The Rust `mysql` driver handles database connections, single-statement queries, and results for the existing C++ SQL wrapper. The Shard Unifier no longer imports the MariaDB client DLL. Keep the existing `ring_db` and `nel_db` settings. Loopback uses plain TCP for the quickstart. Remote hosts require TLS with certificate verification. Set `MSWRequireLocalTLS = 1;` to require TLS on loopback too.
 
+The Rust name registry owns character and guild name validation, lookup, assignment, and reservation. Temporary character reservations last five minutes on the specified home mainland. Guild names are unique across mainlands. A character lookup without a mainland succeeds only when one character has that exact name, ignoring ASCII case. The C++ adapter reads the existing name files and database rows, forwards mail renames, and gives CharacterSynchronisation a slot-ordered view for NeL broadcasts.
+
 ```powershell
 ./server/shard_unifier_service/tests/smoke.ps1 -Executable ./build/Debug/ryzom_shard_unifier_service.exe -NativeBin ../build_win32/bin/Debug -ReferenceExecutable ../build_win32/bin/Debug/ryzom_shard_unifier_service.exe
 ```
@@ -111,7 +117,7 @@ The smoke test checks startup and module registration with an isolated configura
 ./server/shard_unifier_service/tests/mysql-smoke.ps1 -Executable ./build/Debug/ryzom_shard_unifier_service.exe -MariaDbBin ../external/mariadb/bin
 ```
 
-The database smoke test launches a disposable loopback MariaDB with TLS disabled. It checks all six module instances, nine connections across the Ring and NeL schemas, and a session read and update that preserves UTF-8 and DATETIME values.
+The database smoke test launches a disposable loopback MariaDB with TLS disabled. It verifies all six module instances, nine connections across the Ring and NeL schemas, and a session update that preserves UTF-8 and DATETIME values. It also checks legacy name file loading, default replacement of a forbidden character name, and a mainland-scoped rename through the `renamePlayer` command.
 
 ## NeL wire format
 

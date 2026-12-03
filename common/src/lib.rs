@@ -21,6 +21,48 @@ pub fn is_link(meta: &Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+/// Move an entry without replacing an existing destination.
+#[cfg(windows)]
+pub fn move_without_replacing(from: &Path, to: &Path, _directory: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(existing: *const u16, destination: *const u16) -> i32;
+    }
+
+    fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid move path");
+        let parent = path.parent().ok_or_else(invalid)?;
+        let name = path.file_name().ok_or_else(invalid)?;
+        // Resolve the parent for long paths while moving the named entry itself.
+        let path = fs::canonicalize(parent)?.join(name);
+        Ok(path.as_os_str().encode_wide().chain([0]).collect())
+    }
+
+    let from = wide_path(from)?;
+    let to = wide_path(to)?;
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn move_without_replacing(from: &Path, to: &Path, directory: bool) -> io::Result<()> {
+    if directory {
+        match fs::symlink_metadata(to) {
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(from, to)
+    } else {
+        fs::hard_link(from, to)?;
+        fs::remove_file(from)
+    }
+}
+
 /// Read a token using the NeL CSString::firstWord rules used by state files.
 pub fn first_word<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
     let start = input.iter().position(|byte| !byte.is_ascii_whitespace())?;

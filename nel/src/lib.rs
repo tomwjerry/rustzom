@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+pub mod wildcard;
 pub mod wire;
 
 use std::{ffi::c_void, slice};

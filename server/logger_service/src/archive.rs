@@ -1,29 +1,49 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Based on log_storage.h, Copyright (C) 2010 Winch Gate Property Limited.
 
+use nel::wire::BinaryReader;
 use std::{
     collections::BTreeMap,
     io::{self, Write},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct ParamId<'a> {
-    name: &'a [u8],
-    kind: u32,
+pub(crate) struct ParamId<'a> {
+    pub name: &'a [u8],
+    pub kind: u32,
 }
 
-struct Definition<'a> {
-    params: Vec<ParamId<'a>>,
-    lists: Vec<ParamId<'a>>,
+pub(crate) struct ParamDesc<'a> {
+    pub id: ParamId<'a>,
+    pub list: bool,
 }
 
-struct DiskEntry {
-    kind: u32,
-    date: u32,
-    depth: u32,
-    shard: u32,
-    params: Vec<u32>,
-    lists: Vec<Vec<u32>>,
+pub(crate) struct Definition<'a> {
+    pub name: &'a [u8],
+    pub context: bool,
+    pub text: &'a [u8],
+    pub params: Vec<ParamDesc<'a>>,
+    pub lists: Vec<ParamDesc<'a>>,
+}
+
+pub(crate) struct DiskEntry {
+    pub kind: u32,
+    pub date: u32,
+    pub depth: u32,
+    pub shard: u32,
+    pub params: Vec<u32>,
+    pub lists: Vec<Vec<u32>>,
+}
+
+pub(crate) enum Value<'a> {
+    Bits(u64),
+    Text(&'a [u8]),
+}
+
+pub(crate) struct DecodedArchive<'a> {
+    pub definitions: Vec<Definition<'a>>,
+    pub entries: Vec<DiskEntry>,
+    pub tables: BTreeMap<ParamId<'a>, Vec<Value<'a>>>,
 }
 
 pub struct Archive<'a> {
@@ -32,80 +52,186 @@ pub struct Archive<'a> {
     tables: BTreeMap<ParamId<'a>, Vec<&'a [u8]>>,
 }
 
-struct Reader<'a>(&'a [u8]);
+struct Reader<'a>(BinaryReader<'a>);
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, length: usize) -> io::Result<&'a [u8]> {
-        let (part, rest) = self
-            .0
-            .split_at_checked(length)
-            .ok_or_else(|| invalid("truncated log data"))?;
-        self.0 = rest;
-        Ok(part)
+    fn new(bytes: &'a [u8]) -> Self {
+        Self(BinaryReader::new(bytes))
     }
 
     fn word(&mut self) -> io::Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        self.0.read_u32()
     }
 
     fn count(&mut self, item_minimum: usize) -> io::Result<usize> {
         let count = self.word()? as usize;
-        if count > i32::MAX as usize || count > self.0.len() / item_minimum {
+        if count > i32::MAX as usize || count > self.0.remaining().len() / item_minimum {
             return Err(invalid("log collection length exceeds the available data"));
         }
         Ok(count)
     }
 
-    fn string(&mut self) -> io::Result<&'a [u8]> {
-        let len = self.word()? as usize;
-        self.take(len)
-    }
-
-    fn boolean(&mut self) -> io::Result<()> {
-        match self.take(1)? {
-            [0 | 1] => Ok(()),
-            _ => Err(invalid("invalid log boolean")),
+    fn param_id(&mut self) -> io::Result<ParamId<'a>> {
+        let name = self.0.read_string()?;
+        let kind = self.word()?;
+        if kind > 7 {
+            return Err(invalid("unknown log parameter type"));
         }
+        Ok(ParamId { name, kind })
     }
 
-    fn param_definitions(&mut self) -> io::Result<Vec<ParamId<'a>>> {
+    fn param_definitions(&mut self) -> io::Result<Vec<ParamDesc<'a>>> {
         let count = self.count(9)?;
         (0..count)
             .map(|_| {
-                let name = self.string()?;
-                let kind = self.word()?;
-                if kind > 7 {
-                    return Err(invalid("unknown log parameter type"));
-                }
-                self.boolean()?;
-                Ok(ParamId { name, kind })
+                let id = self.param_id()?;
+                let list = self.0.read_bool()?;
+                Ok(ParamDesc { id, list })
             })
             .collect()
     }
 
-    fn value(&mut self, expected: u32) -> io::Result<&'a [u8]> {
-        let start = self.0;
+    fn definitions(&mut self) -> io::Result<Vec<Definition<'a>>> {
+        let count = self.count(17)?;
+        (0..count)
+            .map(|_| {
+                Ok(Definition {
+                    name: self.0.read_string()?,
+                    context: self.0.read_bool()?,
+                    text: self.0.read_string()?,
+                    params: self.param_definitions()?,
+                    lists: self.param_definitions()?,
+                })
+            })
+            .collect()
+    }
+
+    fn read_value(&mut self, expected: u32) -> io::Result<Value<'a>> {
         let kind = self.word()?;
         if kind != expected {
             return Err(invalid("log parameter does not match its definition"));
         }
         match kind {
-            0 | 2 | 3 | 6 => {
-                self.take(4)?;
-            }
-            1 | 5 | 7 => {
-                self.take(8)?;
-            }
-            4 => {
-                self.string()?;
-            }
-            _ => return Err(invalid("unknown log parameter type")),
+            0 | 2 | 3 | 6 => Ok(Value::Bits(u64::from(self.word()?))),
+            1 | 5 | 7 => Ok(Value::Bits(self.0.read_u64()?)),
+            4 => Ok(Value::Text(self.0.read_string()?)),
+            _ => Err(invalid("unknown log parameter type")),
         }
-        Ok(&start[..start.len() - self.0.len()])
+    }
+
+    fn value_bytes(&mut self, expected: u32) -> io::Result<&'a [u8]> {
+        let start = self.0.remaining();
+        self.read_value(expected)?;
+        Ok(&start[..start.len() - self.0.remaining().len()])
+    }
+
+    fn indexes(&mut self, expected_count: Option<usize>) -> io::Result<Vec<u32>> {
+        let count = self.count(4)?;
+        if expected_count.is_some_and(|expected| count != expected) {
+            return Err(invalid("incorrect scalar log parameter count"));
+        }
+        (0..count).map(|_| self.word()).collect()
+    }
+}
+
+fn log_depth(depth: &mut u32, date: u32) -> io::Result<u32> {
+    if date == u32::MAX {
+        *depth = depth.saturating_sub(1);
+    }
+    let entry_depth = *depth;
+    if date == 0 {
+        *depth = depth
+            .checked_add(1)
+            .ok_or_else(|| invalid("log context stack overflow"))?;
+    }
+    Ok(entry_depth)
+}
+
+impl<'a> DecodedArchive<'a> {
+    pub fn read(data: &'a [u8]) -> io::Result<Self> {
+        let mut reader = Reader::new(data);
+        let definitions = reader.definitions()?;
+        let count = reader.count(24)?;
+        let mut entries = Vec::with_capacity(count);
+        let mut depth = 0;
+        for _ in 0..count {
+            let kind = reader.word()?;
+            let definition = definitions
+                .get(kind as usize)
+                .ok_or_else(|| invalid("invalid log definition index"))?;
+            let date = reader.word()?;
+            let entry_depth = reader.word()?;
+            if entry_depth != log_depth(&mut depth, date)? {
+                return Err(invalid("inconsistent log context depth"));
+            }
+            let shard = reader.word()?;
+            let params = reader.indexes(Some(definition.params.len()))?;
+            let list_count = reader.count(4)?;
+            if list_count != definition.lists.len() {
+                return Err(invalid("incorrect log list count"));
+            }
+            let lists = (0..list_count)
+                .map(|_| reader.indexes(None))
+                .collect::<io::Result<_>>()?;
+            entries.push(DiskEntry {
+                kind,
+                date,
+                depth: entry_depth,
+                shard,
+                params,
+                lists,
+            });
+        }
+        let table_count = reader.count(12)?;
+        let mut tables = BTreeMap::new();
+        for _ in 0..table_count {
+            let id = reader.param_id()?;
+            let count = reader.count(8)?;
+            let values = (0..count)
+                .map(|_| reader.read_value(id.kind))
+                .collect::<io::Result<Vec<_>>>()?;
+            if tables.insert(id, values).is_some() {
+                return Err(invalid("duplicate log parameter table"));
+            }
+        }
+        if !reader.0.remaining().is_empty() {
+            return Err(invalid("trailing data after log parameter tables"));
+        }
+        let archive = Self {
+            definitions,
+            entries,
+            tables,
+        };
+        archive.validate_indexes()?;
+        Ok(archive)
+    }
+
+    fn validate_indexes(&self) -> io::Result<()> {
+        for entry in &self.entries {
+            let definition = &self.definitions[entry.kind as usize];
+            for (param, index) in definition.params.iter().zip(&entry.params) {
+                self.check_indexes(param.id, std::slice::from_ref(index))?;
+            }
+            for (param, indexes) in definition.lists.iter().zip(&entry.lists) {
+                self.check_indexes(param.id, indexes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_indexes(&self, id: ParamId<'_>, indexes: &[u32]) -> io::Result<()> {
+        let table = self
+            .tables
+            .get(&id)
+            .ok_or_else(|| invalid("missing log parameter table"))?;
+        if indexes.iter().any(|&index| index as usize >= table.len()) {
+            return Err(invalid("invalid log parameter index"));
+        }
+        Ok(())
     }
 }
 
@@ -113,68 +239,53 @@ impl<'a> Archive<'a> {
     // The adapter writes the NeL definition vector, then repeated shard ID and
     // TLogInfo pairs. Borrow the original bytes for definitions and typed values.
     pub fn from_wire(wire: &'a [u8]) -> io::Result<Self> {
-        let mut reader = Reader(wire);
-        let count = reader.count(17)?;
-        let mut definitions = Vec::with_capacity(count);
+        let mut reader = Reader::new(wire);
+        let definitions = reader.definitions()?;
         let mut names = BTreeMap::new();
-        for index in 0..count {
-            let name = reader.string()?;
-            reader.boolean()?;
-            reader.string()?;
-            let params = reader.param_definitions()?;
-            let lists = reader.param_definitions()?;
-            definitions.push(Definition { params, lists });
-            names.entry(name).or_insert(index);
+        for (index, definition) in definitions.iter().enumerate() {
+            names.entry(definition.name).or_insert(index);
         }
         let mut archive = Self {
-            definitions: &wire[..wire.len() - reader.0.len()],
+            definitions: &wire[..wire.len() - reader.0.remaining().len()],
             entries: Vec::new(),
             tables: BTreeMap::new(),
         };
         let mut depth = 0u32;
-        while !reader.0.is_empty() {
+        while !reader.0.remaining().is_empty() {
             let shard = reader.word()?;
-            let name = reader.string()?;
+            let name = reader.0.read_string()?;
             let date = reader.word()?;
             let &kind = names
                 .get(name)
                 .ok_or_else(|| invalid("log name has no definition"))?;
             let definition = &definitions[kind];
-            if date == u32::MAX {
-                depth = depth.saturating_sub(1);
-            }
             let mut entry = DiskEntry {
                 kind: kind as u32,
                 date,
-                depth,
+                depth: log_depth(&mut depth, date)?,
                 shard,
                 params: Vec::with_capacity(definition.params.len()),
                 lists: Vec::with_capacity(definition.lists.len()),
             };
-            if date == 0 {
-                depth = depth
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("log context stack overflow"))?;
-            }
             if reader.count(8)? != definition.params.len() {
                 return Err(invalid("incorrect scalar log parameter count"));
             }
-            for &param in &definition.params {
-                let value = reader.value(param.kind)?;
+            for param in &definition.params {
+                let value = reader.value_bytes(param.id.kind)?;
                 entry.params.push(store_value(
-                    archive.tables.entry(param).or_default(),
+                    archive.tables.entry(param.id).or_default(),
                     value,
                 )?);
             }
             if reader.count(4)? != definition.lists.len() {
                 return Err(invalid("incorrect log list count"));
             }
-            for &param in &definition.lists {
+            for param in &definition.lists {
                 let count = reader.count(8)?;
-                let table = archive.tables.entry(param).or_default();
+                let table = archive.tables.entry(param.id).or_default();
                 let mut indexes = Vec::with_capacity(count);
                 for _ in 0..count {
-                    indexes.push(store_value(table, reader.value(param.kind)?)?);
+                    indexes.push(store_value(table, reader.value_bytes(param.id.kind)?)?);
                 }
                 entry.lists.push(indexes);
             }
@@ -332,6 +443,15 @@ mod tests {
         archive.write(&mut actual).unwrap();
         assert_eq!(actual, expected);
         assert!(Archive::from_wire(&wire[..wire.len() - 1]).is_err());
+        let decoded = DecodedArchive::read(&actual).unwrap();
+        assert_eq!(decoded.entries.len(), 3);
+        assert_eq!(decoded.entries[1].lists, [vec![1, 2]]);
+        assert_eq!(decoded.entries[1].depth, 1);
+        assert!(DecodedArchive::read(&actual[..actual.len() - 1]).is_err());
+        // Change the first value index of Entry without changing the structure.
+        let index = def_end + 4 + 24 + 20;
+        actual[index..index + 4].copy_from_slice(&99u32.to_le_bytes());
+        assert!(DecodedArchive::read(&actual).is_err());
     }
 
     #[test]
@@ -349,8 +469,8 @@ mod tests {
             let mut bytes = Vec::new();
             word(&mut bytes, kind);
             bytes.extend(body);
-            assert_eq!(Reader(&bytes).value(kind).unwrap(), bytes);
-            assert!(Reader(&bytes).value((kind + 1) % 8).is_err());
+            assert_eq!(Reader::new(&bytes).value_bytes(kind).unwrap(), bytes);
+            assert!(Reader::new(&bytes).value_bytes((kind + 1) % 8).is_err());
         }
     }
 }

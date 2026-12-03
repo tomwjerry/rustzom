@@ -198,13 +198,13 @@ if(RYZOM_BUILD_SHARD_UNIFIER_SERVICE)
     add_rust_shard_service(shard_unifier_service
         server/shard_unifier_service/native/chat_unifier.cpp
         server/shard_unifier_service/native/mysql_compat.cpp
+        server/shard_unifier_service/native/name_manager.cpp
         server/shard_unifier_service/native/shard_access.cpp
         "${su_cpp}/character_sync.cpp"
         "${su_cpp}/database_mapping.cpp"
         "${su_cpp}/entity_locator.cpp"
         "${su_cpp}/login_service.cpp"
         "${su_cpp}/mail_forum_notfier_fwd.cpp"
-        "${su_cpp}/name_manager.cpp"
         "${su_cpp}/nel_database_mapping.cpp"
         "${su_cpp}/ring_session_manager.cpp"
         "${su_cpp}/shard_unifier_service.cpp"
@@ -214,6 +214,10 @@ if(RYZOM_BUILD_SHARD_UNIFIER_SERVICE)
         "${RYZOM_SOURCE_DIR}/ryzom/server/src/server_share/mysql_wrapper.cpp"
         "${RYZOM_SOURCE_DIR}/nel/src/misc/common.cpp"
     )
+    # CharacterSynchronisation keeps the upstream module and uses the Rust-backed
+    # name manager's interface for its entity translator messages.
+    set_property(SOURCE "${su_cpp}/character_sync.cpp" APPEND PROPERTY COMPILE_OPTIONS
+        "/FI${CMAKE_CURRENT_SOURCE_DIR}/server/shard_unifier_service/native/name_manager.h")
     target_compile_options(ryzom_shard_unifier_service PRIVATE /bigobj)
     target_include_directories(ryzom_shard_unifier_service PRIVATE "${vcpkg}/include/libxml2")
     add_custom_command(TARGET ryzom_shard_unifier_service POST_BUILD

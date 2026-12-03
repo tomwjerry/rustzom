@@ -4,6 +4,7 @@
 mod file_class;
 mod mode;
 mod path;
+mod queue;
 mod storage;
 
 use nel::{Bytes, TextSink, emit_text};

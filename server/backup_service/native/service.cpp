@@ -32,6 +32,7 @@
 #include "backup_service.h"
 #include "web_connection.h"
 #include "service_bridge.h"
+#include "queue_bridge.h"
 
 #include <memory>
 
@@ -580,6 +581,7 @@ void CBackupService::init()
 	initWebConnection();
 
 	_CallbackServer = new NLNET::CCallbackServer;
+	_CallbackServer->setDisconnectionCallback([](TSockId from, void *) { bs_queue::cancelSyncReads(from); }, nullptr);
 	_CallbackServer->addCallbackArray(cbSyncArray, sizeofarray(cbSyncArray));
 	// open the layer 3 callback server if required
 	if (L3ListeningPort != 0)

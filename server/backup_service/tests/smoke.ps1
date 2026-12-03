@@ -141,7 +141,7 @@ function Connect-Fixture([int] $Port, $Process, [string] $LogDirectory) {
     throw "Backup service did not open its fixture port. Logs in $LogDirectory"
 }
 
-function Start-BackupFixture([string] $Path, [string] $Label, [int] $MasterPort = 0) {
+function Start-BackupFixture([string] $Path, [string] $Label, [int] $MasterPort = 0, [bool] $ConsolePipe = $false) {
     $exe = (Resolve-Path -LiteralPath $Path).Path
     $directory = New-Item -ItemType Directory -Path (Join-Path $ScratchDirectory "$Label-$([guid]::NewGuid())")
     $writePort, $readPort, $webPort = Get-FixturePorts
@@ -164,8 +164,145 @@ L3ListeningPort = $readPort;
     [IO.File]::WriteAllText((Join-Path $directory.FullName 'backup_smoke.cfg'), $config)
     Copy-Item -LiteralPath $SheetId -Destination (Join-Path $directory.FullName 'sheet_id.bin')
     $arguments = '-A.', '-C.', '-L.', "-P$writePort", '--fullname=backup_smoke', '--nobreak'
-    $server = Start-Process -FilePath $exe -WorkingDirectory $directory.FullName -WindowStyle Hidden -PassThru -ArgumentList $arguments
+    if ($ConsolePipe) {
+        $settings = [Diagnostics.ProcessStartInfo]::new($exe)
+        $settings.WorkingDirectory = $directory.FullName
+        $settings.UseShellExecute = $false
+        $settings.RedirectStandardInput = $true
+        $settings.CreateNoWindow = $true
+        $settings.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+        foreach ($argument in $arguments) { $settings.ArgumentList.Add($argument) }
+        $server = [Diagnostics.Process]::Start($settings)
+    } else {
+        $server = Start-Process -FilePath $exe -WorkingDirectory $directory.FullName -WindowStyle Hidden -PassThru -ArgumentList $arguments
+    }
     return @{ process = $server; directory = $directory; writePort = $writePort; readPort = $readPort }
+}
+
+function Identify-Egs($Stream) {
+    Send-Message $Stream 0 UN_SIDENT {
+        param($out)
+        Write-Text $out 'EGS'
+        $out.Write([uint16]0)
+        $out.Write([byte]0)
+        $out.Write($true)
+    }
+}
+
+function Get-StallNotice($Stream) {
+    $notice = Receive-Message $Stream 'STALL_MODE'
+    try {
+        $result = @{ stalled = $notice.ReadBoolean(); reason = (Read-Text $notice) }
+        if ($notice.BaseStream.Position -ne $notice.BaseStream.Length) { throw 'Unexpected stall notice data' }
+        return $result
+    } finally { $notice.Dispose() }
+}
+
+function Wait-FixtureState([scriptblock] $Check, [string] $Failure, [int] $TimeoutMs = 5000) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    do {
+        if (& $Check) { return }
+        Start-Sleep -Milliseconds 25
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw $Failure
+}
+
+function Invoke-QueueSmoke([string] $Path) {
+    $fixture = Start-BackupFixture $Path 'queue' 0 $true
+    $server = $fixture.process
+    $directory = $fixture.directory.FullName
+    $store = Join-Path $directory 'store'
+    $log = Join-Path $directory 'log.log'
+    $first = $null
+    $second = $null
+    $reader = $null
+    try {
+        New-Item -ItemType Directory -Path $store -Force | Out-Null
+        $first = Connect-Fixture $fixture.writePort $server $directory
+        $stream = $first.GetStream()
+        Identify-Egs $stream
+        [IO.File]::WriteAllBytes("$store/locked.bin", [byte[]]@(1))
+        $lock = [IO.File]::Open("$store/locked.bin", [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            Send-Message $stream 1 append_file { param($out) Write-Text $out 'locked.bin'; $out.Write([byte]2) }
+            Send-Message $stream 2 save_file { param($out) Write-Text $out 'after-retry.bin'; $out.Write([byte]3) }
+            Wait-FixtureState { Test-LogMessage $log "RETRY:WRITE: file 'locked.bin'" } 'No replacement retry was observed' 2500
+            if (Test-Path -LiteralPath "$store/after-retry.bin") { throw 'A later write overtook a retry' }
+        } finally { $lock.Dispose() }
+        Send-Message $stream 3 load_file { param($out) $out.Write([uint32]1); Write-Text $out 'locked.bin' }
+        Send-Message $stream 4 load_file { param($out) $out.Write([uint32]2); Write-Text $out 'after-retry.bin' }
+        if ((Receive-File $stream 1).hex -cne '0102' -or (Receive-File $stream 2).hex -cne '03') {
+            throw 'The retry did not complete in order or appended more than once'
+        }
+
+        $barrier = Join-Path $store 'blocked.bin'
+        New-Item -ItemType Directory -Path $barrier | Out-Null
+        Send-Message $stream 5 save_file { param($out) Write-Text $out 'blocked.bin'; $out.Write([byte]4) }
+        $stall = Get-StallNotice $stream
+        if (!$stall.stalled -or $stall.reason -cnotmatch 'MAJOR_FAILURE:WRITE.*blocked[.]bin') {
+            throw "Unexpected major failure notice: $($stall.reason)"
+        }
+        Send-Message $stream 6 save_file { param($out) Write-Text $out 'after-stall.bin'; $out.Write([byte]5) }
+        Send-Message $stream 7 BS_PING {}
+        (Receive-Message $stream 'BS_PONG').Dispose()
+        if (Test-Path -LiteralPath "$store/after-stall.bin") { throw 'A write ran during a stall' }
+        $second = Connect-Fixture $fixture.writePort $server $directory
+        $late = $second.GetStream()
+        Identify-Egs $late
+        $replay = Get-StallNotice $late
+        if (!$replay.stalled -or $replay.reason -cne $stall.reason) { throw 'A late EGS did not receive the current stall reason' }
+
+        $reader = Connect-Fixture $fixture.readPort $server $directory
+        $read = $reader.GetStream()
+        Send-Message $read 0 load_file { param($out) $out.Write([uint32]19); Write-Text $out 'disconnected-reader.bin' }
+        if (!(Get-ReadMode $read 1)) { throw 'The independent read-mode gate changed during a stall' }
+        $reader.Dispose()
+        $reader = $null
+        [IO.Directory]::Delete($barrier)
+        $server.StandardInput.WriteLine('resumeShard')
+        foreach ($peer in $stream,$late) {
+            $resume = Get-StallNotice $peer
+            if ($resume.stalled -or $resume.reason -cne 'MANUAL BS RESUME') { throw 'Wrong resume notice' }
+        }
+        Send-Message $stream 8 load_file { param($out) $out.Write([uint32]3); Write-Text $out 'blocked.bin' }
+        Send-Message $stream 9 load_file { param($out) $out.Write([uint32]4); Write-Text $out 'after-stall.bin' }
+        if ((Receive-File $stream 3).hex -cne '04' -or (Receive-File $stream 4).hex -cne '05') {
+            throw 'Resume did not process the retained requests'
+        }
+
+        $server.StandardInput.WriteLine('stallShard')
+        foreach ($peer in $stream,$late) {
+            $manual = Get-StallNotice $peer
+            if (!$manual.stalled -or $manual.reason -cne 'MANUAL BS STALL') { throw 'Wrong operator stall notice' }
+        }
+        Send-Message $stream 10 save_file { param($out) Write-Text $out 'discard.bin'; $out.Write([byte]6) }
+        Send-Message $stream 11 save_file { param($out) Write-Text $out 'kept.bin'; $out.Write([byte]7) }
+        Send-Message $stream 12 BS_PING {}
+        (Receive-Message $stream 'BS_PONG').Dispose()
+        $server.StandardInput.WriteLine('displayFileAccesses')
+        $queuedAccess = '(?m)^\s*\d+\s+([0-9A-Fa-f]+)\s+\d+\s+discard[.]bin\s*$'
+        Wait-FixtureState { (Get-Content -Raw -LiteralPath $log) -match $queuedAccess } 'The stalled request was not listed'
+        $address = [regex]::Match((Get-Content -Raw -LiteralPath $log), $queuedAccess).Groups[1].Value
+        $server.StandardInput.WriteLine("removeFileAccess $address")
+        $server.StandardInput.WriteLine('resumeShard')
+        foreach ($peer in $stream,$late) {
+            $resume = Get-StallNotice $peer
+            if ($resume.stalled -or $resume.reason -cne 'MANUAL BS RESUME') { throw 'Wrong operator resume notice' }
+        }
+        Send-Message $stream 13 load_file { param($out) $out.Write([uint32]5); Write-Text $out 'kept.bin' }
+        if ((Receive-File $stream 5).hex -cne '07' -or (Test-Path -LiteralPath "$store/discard.bin")) {
+            throw 'The operator removal did not discard only the selected request'
+        }
+        Write-Output 'Backup retries and stalls preserved queue order, EGS notices, and operator commands.'
+    } catch {
+        throw "Backup queue fixture failed. Logs in ${directory}: $_"
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        if ($second) { $second.Dispose() }
+        if ($first) { $first.Dispose() }
+        if (!$server.HasExited) { Stop-Process -Id $server.Id }
+        $server.Dispose()
+    }
 }
 
 function Invoke-BackupSmoke([string] $Path, [string] $Label) {
@@ -291,4 +428,5 @@ try {
     } else {
         Write-Output 'Backup loopback smoke checks passed.'
     }
+    Invoke-QueueSmoke $Executable
 } finally { $env:Path = $originalPath }

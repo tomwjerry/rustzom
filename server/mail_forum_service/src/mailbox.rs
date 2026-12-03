@@ -2,7 +2,7 @@
 // Based on mail_forum_service.cpp, Copyright (C) 2010 Winch Gate Property Limited
 // and Copyright (C) 2014-2021 Jan BOON (Kaetemi).
 
-use ryzom_common::{atomic_write, is_link};
+use ryzom_common::{atomic_write, is_link, move_without_replacing};
 use std::{
     ffi::OsStr,
     fs::{self, Metadata},
@@ -221,50 +221,6 @@ pub fn rename(root: &Path, shard: u32, from: &[u8], to: &[u8]) -> io::Result<Opt
         return archive(&old, "renamed").map(Some);
     }
     Ok(None)
-}
-
-#[cfg(windows)]
-fn move_without_replacing(from: &Path, to: &Path, _directory: bool) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileW(existing: *const u16, destination: *const u16) -> i32;
-    }
-
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain([0]).collect()
-    }
-    // Canonicalize the parent only. Move the child entry as named and use
-    // Windows' verbatim path spelling for long paths.
-    fn full_path(path: &Path) -> io::Result<PathBuf> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| invalid("invalid mailbox path"))?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| invalid("invalid mailbox path"))?;
-        Ok(fs::canonicalize(parent)?.join(name))
-    }
-    let from = wide(&full_path(from)?);
-    let to = wide(&full_path(to)?);
-    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } != 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(windows))]
-fn move_without_replacing(from: &Path, to: &Path, directory: bool) -> io::Result<()> {
-    if directory {
-        if metadata(to)?.is_some() {
-            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-        }
-        fs::rename(from, to)
-    } else {
-        fs::hard_link(from, to)?;
-        fs::remove_file(from)
-    }
 }
 
 #[cfg(test)]

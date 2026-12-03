@@ -3,6 +3,8 @@
 mod access;
 mod chat;
 mod mysql;
+mod names;
+mod names_ffi;
 
 use access::{Mainland, PermissionRow};
 use chat::ChatRoutes;

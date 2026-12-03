@@ -18,6 +18,8 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "nel/misc/types_nl.h"
+#include <algorithm>
+#include <cstring>
 #include <list>
 #include <time.h>
 #include "nel/misc/time_nl.h"
@@ -63,6 +65,135 @@ extern void admin_modules_forceLink();
 void foo()
 {
 	admin_modules_forceLink();
+}
+
+namespace
+{
+	template <typename Action>
+	bool materializeArchive(Action action) noexcept
+	{
+		try
+		{
+			action();
+			return true;
+		}
+		catch (...)
+		{
+			return false;
+		}
+	}
+
+	TSupportedParamType parameterType(std::uint32_t kind)
+	{
+		return TSupportedParamType(static_cast<TSupportedParamType::TValues>(kind));
+	}
+
+	void loadParamDescs(vector<TParamDesc> &out, lgs_archive::Slice<lgs_archive::Param> params)
+	{
+		out.resize(params.len);
+		for (std::size_t i = 0; i < params.len; ++i)
+		{
+			const auto &source = params.data[i];
+			out[i].setName(nel_bridge::string(source.name));
+			out[i].setType(parameterType(source.kind));
+			out[i].setList(source.list);
+		}
+	}
+
+	extern "C" bool loadDefinition(void *context, const lgs_archive::Definition *source) noexcept
+	{
+		return materializeArchive([&] {
+			auto &storage = *static_cast<CLogStorage *>(context);
+			auto name = nel_bridge::string(source->name);
+			storage._LogDefIndex.emplace(name, storage._LogDefs.size());
+			auto &definition = storage._LogDefs.emplace_back();
+			definition.setLogName(std::move(name));
+			definition.setLogText(nel_bridge::string(source->text));
+			definition.setContext(source->context);
+			loadParamDescs(definition.getParams(), source->params);
+			loadParamDescs(definition.getListParams(), source->lists);
+		});
+	}
+
+	void loadIndexes(vector<uint32> &out, lgs_archive::Slice<std::uint32_t> indexes)
+	{
+		if (indexes.len)
+			out.assign(indexes.data, indexes.data + indexes.len);
+	}
+
+	extern "C" bool loadEntry(void *context, const lgs_archive::Entry *source) noexcept
+	{
+		return materializeArchive([&] {
+			auto &entry = static_cast<CLogStorage *>(context)->_DiskLogEntries.emplace_back();
+			entry.LogType = source->kind;
+			entry.LogDate = source->date;
+			entry.ContextStack = source->depth;
+			entry.ShardId = source->shard;
+			loadIndexes(entry.ParamIndex, source->params);
+			entry.ListParamIndex.resize(source->lists.len);
+			for (std::size_t i = 0; i < source->lists.len; ++i)
+				loadIndexes(entry.ListParamIndex[i], source->lists.data[i]);
+		});
+	}
+
+	TParamValue loadValue(TSupportedParamType type, const lgs_archive::Value &value)
+	{
+		const auto low = static_cast<uint32>(value.bits);
+		switch (type.getValue())
+		{
+		case TSupportedParamType::spt_uint32: return TParamValue(low);
+		case TSupportedParamType::spt_uint64: return TParamValue(static_cast<uint64>(value.bits));
+		case TSupportedParamType::spt_sint32:
+		{
+			sint32 decoded;
+			std::memcpy(&decoded, &low, sizeof(decoded));
+			return TParamValue(decoded);
+		}
+		case TSupportedParamType::spt_float:
+		{
+			float decoded;
+			std::memcpy(&decoded, &low, sizeof(decoded));
+			return TParamValue(decoded);
+		}
+		case TSupportedParamType::spt_string: return TParamValue(nel_bridge::string(value.text));
+		case TSupportedParamType::spt_entityId: return TParamValue(CEntityId(value.bits));
+		case TSupportedParamType::spt_sheetId: return TParamValue(CSheetId(low));
+		case TSupportedParamType::spt_itemId: return TParamValue(TItemId(value.bits));
+		default: throw NLMISC::Exception("Unknown decoded logger parameter type");
+		}
+	}
+
+	extern "C" bool loadTable(void *context, nel_bridge::Bytes name, std::uint32_t kind,
+		lgs_archive::Slice<lgs_archive::Value> values) noexcept
+	{
+		return materializeArchive([&] {
+			const CLogStorage::TLogParamId id{nel_bridge::string(name), parameterType(kind)};
+			auto &table = static_cast<CLogStorage *>(context)->_ParamTables[id];
+			table.reserve(values.len);
+			for (std::size_t i = 0; i < values.len; ++i)
+				table.push_back(loadValue(id.ParamType, values.data[i]));
+		});
+	}
+
+	bool readArchive(const string &filename, CLogStorage &storage)
+	{
+		CLogStorage decoded;
+		const lgs_archive::Sink sink{loadDefinition, loadEntry, loadTable};
+		string error;
+		if (!lgs_archive::lgs_read_archive(nel_bridge::bytes(filename), &sink, &decoded, nel_bridge::assign_text, &error))
+		{
+			nlwarning("Logger archive '%s': %s", filename.c_str(), error.c_str());
+			return false;
+		}
+		storage = std::move(decoded);
+		nldebug("Loaded %u logs from file %s", static_cast<uint>(storage._DiskLogEntries.size()), filename.c_str());
+		return true;
+	}
+
+	extern "C" void logRecoveryWarning(void *, nel_bridge::Bytes detail) noexcept
+	{
+		nlwarning("Logger recovery: %s", nel_bridge::string(detail).c_str());
+	}
 }
 
 
@@ -659,34 +790,13 @@ public:
 	}
 
 
-	/// Rebuild the last 'hourly' from residual minutely files found on disk
+	/// Recover complete minute checkpoints left by a previous run.
 	void consolidatePreviousFiles()
 	{
-		CLogStorage ls;
-
-		std::string logRoot = ls.getLogRoot();
-		vector<string> files;
-		CPath::getPathContent(logRoot, false, false, true, files, NULL, true);
-		
-		for (uint i=0; i<files.size(); ++i)
-		{
-			if (files[i].find("minutely") != string::npos && files[i].find(".binlog") == files[i].size()-7)
-			{
-				ls.loadLogs(files[i]);
-			}
-		}
-
-		// save all logs in one file
-		ls.saveLogfile("hourly_");
-
-		// delete minute files (even those .tmp file left by failed copy)
-		for (uint i=0; i<files.size(); ++i)
-		{
-			if (files[i].find("minutely") != string::npos)
-			{
-				CFile::deleteFile(files[i]);
-			}
-		}
+		const auto root = CLogStorage::getLogRoot();
+		const auto count = lgs_archive::lgs_recover_archives(nel_bridge::bytes(root), logRecoveryWarning, nullptr);
+		if (count)
+			nlinfo("Logger recovered %u minute checkpoints", static_cast<uint>(count));
 	}
 
 
@@ -1046,16 +1156,11 @@ public:
 			vector<string>	files;
 			CPath::getPathContent(CLogStorage::getLogRoot(), false, false, true, files, NULL, true);
 
-			// first loop to select the file to read according to the date 
-//			set<uint32>	selectedFileIndex;
-			/// This is the ordered by date file selection
-			map<uint32, uint32> selectedFile;
-
-			uint32 previousDate = 0;
+			vector<pair<uint32, uint32>> datedFiles;
 
 			for (uint i=0; i<files.size(); ++i)
 			{
-				if (files[i].substr(files[i].size()-7) == ".binlog" 
+				if (files[i].size() >= 7 && files[i].substr(files[i].size()-7) == ".binlog"
 					&& files[i].find("hourly_") != string::npos)
 				{
 					// extract the date from the file name
@@ -1087,50 +1192,48 @@ public:
 					// let the CRunt time compute the daylight saving offset
 					fileDate.tm_isdst  = -1;
 
-					uint32 date = (uint32)mktime(&fileDate);
-
-					// check that the date is within a selected time slice
-					for (uint j=0; j<timeLine.size(); ++j)
+					datedFiles.emplace_back(static_cast<uint32>(mktime(&fileDate)), i);
+				}
+			}
+			sort(datedFiles.begin(), datedFiles.end());
+			vector<uint32> selectedFiles;
+			uint32 previousDate = 0;
+			uint32 currentDate = 0;
+			for (const auto &[date, i] : datedFiles)
+			{
+				if (date != currentDate)
+				{
+					previousDate = currentDate;
+					currentDate = date;
+				}
+				const auto fileName = CFile::getFilenameWithoutExtension(files[i]);
+				for (const auto &range : timeLine)
+				{
+					const bool overlaps = date >= range.StartDate && previousDate <= range.EndDate;
+					nlinfo("File %s from (%s to %s] is %s in the range [%s - %s)",
+						fileName.c_str(),
+						formatDate(previousDate).c_str(),
+						formatDate(date).c_str(),
+						overlaps ? "accepted" : "REJECTED",
+						formatDate(range.StartDate).c_str(),
+						formatDate(range.EndDate).c_str());
+					if (overlaps)
 					{
-						if (!(	(date < timeLine[j].StartDate && previousDate < timeLine[j].StartDate)
-							|| (date > timeLine[j].EndDate && previousDate > timeLine[j].EndDate))
-							)
-						{
-							nlinfo("File %s from (%s to %s] is accepted in the range [%s - %s)",
-								fileName.c_str(),
-								formatDate(previousDate).c_str(),
-								formatDate(date).c_str(),
-								formatDate(timeLine[j].StartDate).c_str(),
-								formatDate(timeLine[j].EndDate).c_str());
-
-							selectedFile.insert(make_pair(date, i));
-							break;
-						}
-						else
-						{
-							nlinfo("File %s from (%s to %s] is REJECTED from the range [%s - %s)",
-								fileName.c_str(),
-								formatDate(previousDate).c_str(),
-								formatDate(date).c_str(),
-								formatDate(timeLine[j].StartDate).c_str(),
-								formatDate(timeLine[j].EndDate).c_str());
-
-						}
+						selectedFiles.push_back(i);
+						break;
 					}
-
-					previousDate = date;
 				}
 			}
 
-			totalFileSelected = (uint32)selectedFile.size();
+			totalFileSelected = static_cast<uint32>(selectedFiles.size());
 			// now, do the real job, query inside each selected file in ascending date order
-			map<uint32, uint32>::iterator first(selectedFile.begin()), last(selectedFile.end());
-			for (uint counter=0; first != last; ++first, ++counter)
+			for (uint counter = 0; counter < selectedFiles.size(); ++counter)
 			{
-				_QueryStatus.write(TThreadStatus(qs_lql_state, toString("Reading log file %u/%u", counter+1, selectedFile.size())));
+				_QueryStatus.write(TThreadStatus(qs_lql_state, toString("Reading log file %u/%u", counter + 1, totalFileSelected)));
 
-				CLogStorage ls(_LogDefs);
-				ls.loadLogs(files[first->second]);
+				CLogStorage ls;
+				if (!readArchive(files[selectedFiles[counter]], ls))
+					continue;
 
 				// check the timeline limits
 				if (!ls._DiskLogEntries.empty() 
@@ -1143,7 +1246,7 @@ public:
 					continue;
 				}
 
-				_QueryStatus.write(TThreadStatus(qs_lql_state, toString("Processing log file %u/%u", counter+1, selectedFile.size())));
+				_QueryStatus.write(TThreadStatus(qs_lql_state, toString("Processing log file %u/%u", counter + 1, totalFileSelected)));
 				queryLogs(query, ls, result, totalLogParsed, totalLogSelected, totalLogOutput);
 
 				// check the command channel for interrupt request
@@ -1540,7 +1643,8 @@ endQuery:
 			return false;
 
 		CLogStorage ls;
-		ls.loadLogs(args[0]);
+		if (!readArchive(args[0], ls))
+			return false;
 
 		ls.dumpLogs(log);
 
@@ -1559,7 +1663,8 @@ endQuery:
 		if (!filename.empty())
 		{
 			CLogStorage reader;
-			reader.loadLogs(filename);
+			if (!readArchive(filename, reader))
+				return false;
 			reader.dumpLogs(log);
 		}
 		return true;

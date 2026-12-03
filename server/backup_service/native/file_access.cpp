@@ -25,8 +25,10 @@
 #include "server_share/backup_service_itf.h"
 
 #include "backup_service.h"
+#include "queue_bridge.h"
 #include "storage_bridge.h"
 #include <cstring>
+#include <memory>
 
 using namespace NLNET;
 
@@ -43,6 +45,43 @@ std::string getBackupFileName(const std::string &filename)
 namespace
 {
 	using nel_bridge::bytes;
+
+	// The native backup modules share the upstream manager declaration. The
+	// service has one manager, with its request queue owned here by Rust.
+	std::unique_ptr<bs_queue::Queue, decltype(&bs_queue::bs_queue_free)> FileQueue{nullptr, bs_queue::bs_queue_free};
+
+	extern "C" void deleteAccess(void *access) noexcept
+	{
+		delete static_cast<IFileAccess *>(access);
+	}
+
+	bool buildStallNotice(CMessage &message, const std::string *peer = nullptr)
+	{
+		std::string payload;
+		const auto name = peer ? bytes(*peer) : nel_bridge::Bytes{};
+		if (!bs_queue::bs_queue_notice(FileQueue.get(), peer != nullptr, name, nel_bridge::assign_text, &payload))
+			return false;
+		message.serialBuffer(reinterpret_cast<uint8 *>(payload.data()), static_cast<uint>(payload.size()));
+		return true;
+	}
+
+	void announceStallMode(bool stalled)
+	{
+		CMessage notice("STALL_MODE", false, CMessage::Binary);
+		if (buildStallNotice(notice))
+			CUnifiedNetwork::getInstance()->send("EGS", notice);
+		if (stalled)
+			IService::getInstance()->setCurrentStatus("Stalled");
+		else
+			IService::getInstance()->clearCurrentStatus("Stalled");
+	}
+
+	static_assert(
+		static_cast<unsigned>(IFileAccess::Success) == static_cast<unsigned>(bs_store::Status::Success)
+		&& static_cast<unsigned>(IFileAccess::MinorFailure) == static_cast<unsigned>(bs_store::Status::Minor)
+		&& static_cast<unsigned>(IFileAccess::MajorFailure) == static_cast<unsigned>(bs_store::Status::Major)
+		&& static_cast<unsigned>(IFileAccess::RetryLater) == static_cast<unsigned>(bs_store::Status::Retry),
+		"Backup access result codes must match the Rust queue");
 
 	extern "C" void acceptBackupBytes(void *ctx, nel_bridge::Bytes data, std::uint32_t timestamp) noexcept
 	{
@@ -85,47 +124,49 @@ namespace
 // Init File manager
 void	CFileAccessManager::init()
 {
+	FileQueue.reset(bs_queue::bs_queue_new());
 	_Mode = Normal;
 	_StallAllowed = true;
-	_Accesses.clear();
 }
 
 // Add an access to perform to stack of accesses
 void	CFileAccessManager::stackFileAccess(IFileAccess* access)
 {
-	_Accesses.push_back(access);
+	const auto *peer = access->Requester.RequesterType == TRequester::rt_layer3 ? access->Requester.From : nullptr;
+	bs_queue::bs_queue_push(FileQueue.get(), access, peer, deleteAccess);
 }
 
 // Flushes file accesses
 void	CFileAccessManager::update()
 {
-	// while we are in normal mode, and there are still accesses to perform
-	while (_Mode == Normal && !_Accesses.empty())
+	while (auto *access = static_cast<IFileAccess *>(bs_queue::bs_queue_begin(FileQueue.get())))
 	{
-		// get next access
-		IFileAccess*				access = _Accesses.front();
-		IFileAccess::TReturnCode	rc = access->execute(*this);
-
-		if (rc == IFileAccess::RetryLater)
+		auto status = IFileAccess::MajorFailure;
+		try
 		{
-			// the access is not done and has not failed yet: it stays first, and is executed again by a later update
-			break;
+			status = access->execute(*this);
 		}
-		else if (rc == IFileAccess::MajorFailure)
+		catch (const std::exception &error)
 		{
+			access->FailureReason = error.what();
+		}
+		catch (...)
+		{
+			access->FailureReason = "unexpected exception executing a backup request";
+		}
+
+		if (status == IFileAccess::MajorFailure)
 			nlwarning("Failed to execute access to file '%s', setting to STALLED mode", access->Filename.c_str());
-			setMode(Stalled, access->FailureReason);
-		}
-		else
-		{
-			if (rc == IFileAccess::MinorFailure)
-			{
-				nlwarning("Minor failure in access to file '%s', access is discarded yet.", access->Filename.c_str());
-			}
+		else if (status == IFileAccess::MinorFailure)
+			nlwarning("Minor failure in access to file '%s', access is discarded yet.", access->Filename.c_str());
 
-			_Accesses.pop_front();
-			delete access;
+		if (bs_queue::bs_queue_finish(FileQueue.get(), static_cast<bs_store::Status>(status), bytes(access->FailureReason)))
+		{
+			_Mode = Stalled;
+			announceStallMode(true);
 		}
+		if (status == IFileAccess::RetryLater)
+			break;
 	}
 }
 
@@ -134,18 +175,19 @@ void	CFileAccessManager::release()
 {
 	// An access that waits to be tried again is waited for here: it ends within seconds, done, discarded or as
 	// the failure that stalls the manager
-	while (_Mode == Normal && !_Accesses.empty())
+	while (bs_queue::bs_queue_ready(FileQueue.get()))
 	{
 		update();
-		if (_Mode == Normal && !_Accesses.empty())
+		if (bs_queue::bs_queue_ready(FileQueue.get()))
 			NLMISC::nlSleep(50);
 	}
 
-	if (!_Accesses.empty())
+	if (bs_queue::bs_queue_at(FileQueue.get(), 0))
 	{
 		nlwarning("WARNING: release asked as file manager still contains pending accesses!");
 		nlwarning("DATA WILL BE LOST!!");
 	}
+	FileQueue.reset();
 }
 
 
@@ -153,24 +195,10 @@ void	CFileAccessManager::release()
 // Force manager mode
 void	CFileAccessManager::setMode(TMode mode, const std::string& reason)
 {
-	if (mode == _Mode)
+	if (!bs_queue::bs_queue_set_stalled(FileQueue.get(), mode == Stalled, bytes(reason)))
 		return;
-
 	_Mode = mode;
-	_Reason = reason;
-
-	NLNET::CMessage	msgout("STALL_MODE");
-	bool			stalled = (_Mode != Normal);
-	std::string		reasonstr = _Reason;
-
-	msgout.serial(stalled, reasonstr);
-	NLNET::CUnifiedNetwork::getInstance()->send("EGS", msgout);
-
-	if (_Mode == Stalled)
-		IService::getInstance()->setCurrentStatus("Stalled");
-	else
-		IService::getInstance()->clearCurrentStatus("Stalled");
-
+	announceStallMode(mode == Stalled);
 }
 
 
@@ -178,15 +206,9 @@ void	CFileAccessManager::setMode(TMode mode, const std::string& reason)
 // Notify service connection
 void	CFileAccessManager::notifyServiceConnection(NLNET::TServiceId serviceId, const std::string& serviceName)
 {
-	if (serviceName == "EGS" && _Mode == Stalled)
-	{
-		NLNET::CMessage	msgout("STALL_MODE");
-		bool			stalled = true;
-		std::string		reason = _Reason;
-
-		msgout.serial(stalled, reason);
-		NLNET::CUnifiedNetwork::getInstance()->send(serviceId, msgout);
-	}
+	CMessage notice("STALL_MODE", false, CMessage::Binary);
+	if (buildStallNotice(notice, &serviceName))
+		CUnifiedNetwork::getInstance()->send(serviceId, notice);
 }
 
 
@@ -194,10 +216,10 @@ void	CFileAccessManager::notifyServiceConnection(NLNET::TServiceId serviceId, co
 // display stacked accesses
 void	CFileAccessManager::displayFileAccesses(NLMISC::CLog& log)
 {
-	uint	i;
-	for (i=0; i<_Accesses.size(); ++i)
+	for (uint i = 0; auto *access = static_cast<IFileAccess *>(bs_queue::bs_queue_at(FileQueue.get(), i)); ++i)
 	{
-		log.displayRawNL("%2d %08p %s %s %s", i, _Accesses[i], _Accesses[i]->Requester.toString().c_str(), _Accesses[i]->Filename.c_str(), _Accesses[i]->FailureReason.c_str());
+		log.displayRawNL("%2d %08p %s %s %s", i, access, access->Requester.toString().c_str(),
+			access->Filename.c_str(), access->FailureReason.c_str());
 	}
 
 }
@@ -205,18 +227,14 @@ void	CFileAccessManager::displayFileAccesses(NLMISC::CLog& log)
 // Remove a file access
 void	CFileAccessManager::removeFileAccess(IFileAccess* access)
 {
-	std::deque<IFileAccess*>::iterator	it;
-	for (it=_Accesses.begin(); it!=_Accesses.end(); ++it)
-	{
-		if ((*it) == access)
-		{
-			delete (*it);
-			_Accesses.erase(it);
-			return;
-		}
-	}
+	bs_queue::bs_queue_remove(FileQueue.get(), access);
 }
 
+void bs_queue::cancelSyncReads(const void *peer)
+{
+	if (FileQueue)
+		bs_queue_disconnect(FileQueue.get(), peer);
+}
 
 
 IFileAccess::TReturnCode CLoadFile::execute(CFileAccessManager &)

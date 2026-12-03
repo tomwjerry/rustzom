@@ -66,12 +66,22 @@ try {
     }
     $seed = @'
 USE ring_fixture;
-INSERT INTO ring_users (user_id,user_name) VALUES (17,'FixtureAccount');
+INSERT INTO ring_users (user_id,user_name) VALUES (17,'FixtureAccount'),(18,'SecondAccount');
+INSERT INTO characters (char_id,char_name,user_id,home_mainland_session_id,creation_date,last_played_date)
+VALUES (272,'FixtureCsr',17,301,'2026-01-02 00:01:00','2026-01-02 00:02:00'),
+       (273,'FixtureName',17,301,'2026-01-02 00:01:00','2026-01-02 00:02:00'),
+       (274,'ForbiddenName',17,301,'2026-01-02 00:01:00','2026-01-02 00:02:00'),
+       (288,'fixturename',18,302,'2026-01-02 00:01:00','2026-01-02 00:02:00');
 INSERT INTO sessions (session_id,state,title,description,plan_date,start_date)
 VALUES (401,'ss_open', CONCAT('A',CHAR(39),'B',CHAR(92),CONVERT(0xF09F8C8D USING utf8mb4)),
         'Fixture session','2026-01-02 00:00:00','2026-01-02 03:04:05');
 '@
     Invoke-FixtureSql $seed | Out-Null
+
+    [IO.File]::WriteAllText((Join-Path $run.FullName 'invalid_entity_names.txt'), 'Forbidden*')
+    [IO.File]::WriteAllText((Join-Path $run.FullName 'reserved_names.xml'),
+        '<?xml version="1.0"?><MAP size="1"><KEY><S>ReservedName</S></KEY><ELM>18</ELM></MAP>')
+    [IO.File]::WriteAllText((Join-Path $run.FullName 'guild_names.txt'), 'First Company 301 -2147483648')
 
     $ring = "ring_db(host=localhost user=root password=$password base=ring_fixture port=$dbPort)"
     $nel = "nel_db(host=localhost user=root password=$password base=nel_fixture port=$dbPort)"
@@ -90,6 +100,10 @@ StartCommands = {
     "moduleManager.createModule EntityLocator el $ring $nel",
     "moduleManager.createModule MailForumNotifierFwd mfnfwd web(port=$mailPort) $ring",
     "moduleManager.createModule ChatUnifierServer cus $ring",
+    "renamePlayer (110:0:0:0) FM.fIXTuREnAMe ReservedName",
+    "renamePlayer (110:0:0:0) FM.fIXTuREnAMe FixtureRenamed",
+    "cs.dump",
+    "cs.dump all",
     "moduleManager.dump"
 };
 "@
@@ -116,7 +130,19 @@ StartCommands = {
     if ($session -cne 'ss_locked,4127425CF09F8C8D,2026-01-02 00:00:00,2026-01-02 03:04:05') {
         throw "Session reload and update changed unexpected data. Logs in $run"
     }
+    $characterNames = @(Invoke-FixtureSql 'SELECT char_name FROM ring_fixture.characters ORDER BY char_id;')
+    if ($characterNames.Count -ne 4 -or $characterNames[0] -cne 'FixtureCsr' -or
+        $characterNames[1] -cne 'FixtureRenamed' -or $characterNames[2] -cnotmatch '^Default[a-z]{5}$' -or
+        $characterNames[3] -cne 'fixturename') {
+        throw "Unexpected character names after load and rename. Logs in $run"
+    }
+    if ($trace -cnotmatch '1 guild names' -or $trace -cnotmatch '1 reserved names' -or
+        $trace -cnotmatch "char_id 273\) : Name 'fixturerenamed' on session 301" -or
+        $trace -cnotmatch "char_id 288\) : Name 'fixturename' on session 302") {
+        throw "CharacterSynchronisation did not report the expected name registry. Logs in $run"
+    }
     Write-Host 'All six modules initialized over Rust MySQL. The session update preserved UTF-8, escaping and DATETIME fields.'
+    Write-Host 'Shard Unifier loaded legacy name files, replaced a forbidden name, and persisted a case-insensitive mainland-scoped rename.'
 } finally {
     if (!$server.HasExited) {
         try {
