@@ -9,8 +9,8 @@ This workspace ports parts of the Ryzom admin, backup, logger, mail and forum, a
 | `common/mysql/` | Rust MySQL connections, TLS policy, and buffered and streamed SQL results |
 | `server/ryzom_admin_service/src/` | Service names, shard orders, executor reports, command routing and timeouts, and high-resolution graph history |
 | `server/ryzom_admin_service/native/` | NeL service entry, coordinator factory, callback and gateway adapters, and RRD tool launch |
-| `server/admin_executor_service/src/` | Executor supervision, restart backoff, runner counters, shard shutdown timing, and `aes_state.txt` |
-| `server/admin_executor_service/native/` | Executor factory, NeL proxies and command handlers, runner file I/O, and host process actions |
+| `server/admin_executor_service/src/` | Executor supervision, restart backoff, runner file I/O, shard shutdown timing, and `aes_state.txt` |
+| `server/admin_executor_service/native/` | Executor factory, NeL proxies and command handlers, and host process actions |
 | `server/ryzom_admin_service/tests/` | Loopback comparison against the existing C++ executable using an isolated config and dummy executor service |
 | `server/backup_service/src/` | Backup file operations, request queue, stall state, replacement retries, read mode, peer heartbeat timing, and file-class lookup |
 | `server/backup_service/native/` | NeL service entry, native request and reply adapters, and peer networking |
@@ -43,14 +43,14 @@ Run the comparison from PowerShell 7 using the existing Debug executable as the 
 ./server/ryzom_admin_service/tests/smoke.ps1 -Executable ./build/Debug/ryzom_admin_service.exe -NativeBin ../build_win32/bin/Debug -ReferenceExecutable ../build_win32/bin/Debug/ryzom_admin_service.exe
 ```
 
-The smoke test checks shard-order queries and writes, executor status, routed and unknown-alias command replies, and an empty graph query. It also simulates a runner using files to compare launch and stop requests, runner counters, and persisted executor orders. Rust unit tests also cover restart backoff and the shard shutdown countdown.
+The smoke test checks shard-order queries and writes, executor status, routed and unknown-alias command replies, and an empty graph query. It also simulates a runner beneath a configured `AESLauncherDir` to compare launch and stop requests, runner counters, and persisted executor orders. Rust unit tests cover deferred launch files, restart backoff, and the shard shutdown countdown.
 
 ## Behavior differences
 
 - Shard order and high-resolution graph files are replaced atomically. Legacy state files are read in their existing formats. Invalid graph file names are rejected and corrupt high-resolution graph files are logged before that series starts again.
 - Web requests are cancelled when their sockets close. Only the executor selected for a command can complete it.
 - The high-resolution graph count and sample maximum use the actual ring bounds and values, including wraparound and all-negative samples. The diagnostic `dump` command displays each service as a tab-separated status row.
-- The executor replaces `aes_state.txt` atomically, treats duplicate countdown checks in one second as one warning, and caps restart delay before arithmetic overflow.
+- The executor replaces `aes_state.txt`, `.launch_ctrl`, and `.deferred_launch_ctrl` files atomically. It treats duplicate countdown checks in one second as one warning and caps restart delay before arithmetic overflow.
 
 ## Backup service
 

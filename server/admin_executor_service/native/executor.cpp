@@ -39,6 +39,7 @@ namespace ADMIN
 	namespace
 	{
 		using aes_bridge::Order;
+		using aes_bridge::RunnerCommand;
 		using NamedOrders = std::vector<std::pair<std::string, bool>>;
 		using ShutdownActions = std::vector<std::pair<std::string, uint32>>;
 
@@ -57,9 +58,6 @@ namespace ADMIN
 			nlwarning("AdminExecutorService: %s", nel_bridge::string(message).c_str());
 		}
 	}
-
-	const char* LAUNCH_CTRL_START = "LAUNCH";
-	const char* LAUNCH_CTRL_STOP = "STOP";
 
 	/// We want 10 slot (you can change this, but need at least 3 slots)
 	const uint32 CRASH_COUNTER_SLOT = 10;
@@ -373,11 +371,14 @@ namespace ADMIN
 
 		void supervise(const std::string &alias, TServiceState &state, uint32 now)
 		{
-			const bool runner_running = getOfflineServiceState(alias) == "RUNNING";
+			const auto launcherPrefix = runnerLauncherPrefix();
+			aes_bridge::RunnerStatus runner{};
+			aes_bridge::aes_runner_status(nel_bridge::bytes(launcherPrefix), nel_bridge::bytes(alias), &runner);
+			const bool runner_running = runner.running;
 			const auto service_order = order(false, alias);
 			const aes_bridge::Observation observation{
 				now, state.StartRequestDate, state.StopRequestDate, RestartBackoffStableRun.get(),
-				RestartBackoffBase.get(), RestartBackoffMax.get(), getServiceStartLoopCounter(alias),
+				RestartBackoffBase.get(), RestartBackoffMax.get(), runner.starts,
 				state.RunningState == TRunningState::rs_stopped,
 				state.RunningState == TRunningState::rs_online,
 				runner_running, service_order == Order::On, service_order == Order::Off,
@@ -537,155 +538,19 @@ namespace ADMIN
 			}
 		}
 
-		// the following routine reads the text string contained in the ".state" file for this service
-		// it's used to provide a 'state' value for services that are registered but are not connected
-		// to give info on whether they've been launched, whether their launcher is online, etc
-		std::string getOfflineServiceState(const std::string& serviceAlias)
+		std::string runnerLauncherPrefix() const
 		{
-			// open the file for reading
-			FILE* f= nlfopen(getServiceStateFileName(serviceAlias), "rt");
-			if (f==NULL) return "STOPPED";
-
-			// setup a buffer to hold the text read from the file
-			uint32 fileSize= NLMISC::CFile::getFileSize(f);
-			std::string txt;
-			txt.resize(fileSize);
-
-			// read the text from the file - note that the number of bytes read may be less than the
-			// number of bytes requested because we've opened the file in text mode and not binary mode
-			uint32 bytesRead= (uint32)fread(&txt[0],1,fileSize,f);
-			txt.resize(bytesRead);
-			fclose(f);
-
-			// return the text read from the file
-			return txt;
+			const auto *launchDir = IService::getInstance()->ConfigFile.getVarPtr("AESLauncherDir");
+			return launchDir ? launchDir->asString() + "/" : std::string();
 		}
 
-		
-		// the following routine reads the text string contained in the "pid.state" file for this service
-		// it's used to provide a early pid information to the AES (before the service is connected)
-		uint32 getOfflineServicePID(const std::string& serviceAlias)
+		bool writeServiceLaunchCtrl(const std::string &serviceAlias, bool deferred, RunnerCommand command)
 		{
-			// open the file for reading
-			FILE* f = nlfopen(getServicePIDFileName(serviceAlias), "rt");
-			if (f==NULL) return 0;
-
-			// setup a buffer to hold the text read from the file
-			uint32 fileSize= NLMISC::CFile::getFileSize(f);
-			std::string txt;
-			txt.resize(fileSize);
-
-			// read the text from the file - note that the number of bytes read may be less than the
-			// number of bytes requested because we've opened the file in text mode and not binary mode
-			uint32 bytesRead= (uint32)fread(&txt[0],1,fileSize,f);
-			txt.resize(bytesRead);
-			fclose(f);
-
-			// return the pid read from the file
-			uint32 pid;
-			NLMISC::fromString(txt, pid);
-
-			return pid;
-		}
-
-
-		// the following routine reads the text string contained in the ".start_counter" file for this service
-		// it's used to provide the number of start done by the runner loop on the service
-		// This is used for the chain crash detector system.
-		uint32 getServiceStartLoopCounter(const std::string& serviceAlias)
-		{
-			// open the file for reading
-			FILE* f= nlfopen(getServiceLoopCounterFileName(serviceAlias), "rt");
-			if (f==NULL) 
-				return 0;
-
-			// setup a buffer to hold the text read from the file
-			uint32 fileSize= NLMISC::CFile::getFileSize(f);
-			std::string txt;
-			txt.resize(fileSize);
-
-			// read the text from the file - note that the number of bytes read may be less than the
-			// number of bytes requested because we've opened the file in text mode and not binary mode
-			uint32 bytesRead= (uint32)fread(&txt[0],1,fileSize,f);
-			txt.resize(bytesRead);
-			fclose(f);
-
-			// parse the text in the buffer
-			uint32 counter;
-			NLMISC::fromString(txt, counter);
-
-			return counter;
-		}
-
-		// retrieve service launch info in the config file
-		bool getServiceLaunchInfo(const string& serviceAlias, string& path)
-		{
-			string basePath;
-			CConfigFile::CVar *launchDir = IService::getInstance()->ConfigFile.getVarPtr("AESLauncherDir");
-			if (launchDir != NULL)
-			{
-				basePath = launchDir->asString()+"/";
-			}
-
-			if (_RegisteredServices.find(serviceAlias) == _RegisteredServices.end())
+			if (_RegisteredServices.count(serviceAlias) == 0)
 				return false;
-			path = basePath + serviceAlias+"/";
-
-			return true;
-		}
-
-		
-		std::string getServiceStateFileName(const std::string& serviceAlias)
-		{
-			string servicePath;
-			if (getServiceLaunchInfo(serviceAlias, servicePath))
-				return NLMISC::CPath::standardizePath(servicePath)+serviceAlias+".state";
-			else
-				return string();
-		}
-
-		std::string getServicePIDFileName(const std::string& serviceAlias)
-		{
-			string servicePath;
-			if (getServiceLaunchInfo(serviceAlias, servicePath))
-				return NLMISC::CPath::standardizePath(servicePath)+"pid.state";
-			else
-				return string();
-		}
-
-		std::string getServiceLoopCounterFileName(const std::string& serviceAlias)
-		{
-			string servicePath;
-			if (getServiceLaunchInfo(serviceAlias, servicePath))
-				return NLMISC::CPath::standardizePath(servicePath)+serviceAlias+".start_count";
-			else
-				return string();
-		}
-
-		std::string getServiceLaunchCtrlFileName(const std::string& serviceAlias,const std::string& serviceExecutionPath, bool deferred)
-		{
-			return NLMISC::CPath::standardizePath(serviceExecutionPath)+serviceAlias+(deferred?".deferred_":".")+"launch_ctrl";
-		}
-
-
-		bool writeServiceLaunchCtrl(const std::string& serviceAlias, bool deferred, const std::string& txt)
-		{
-			string path;
-			if (!getServiceLaunchInfo(serviceAlias, path))
-				return false;
-
-			// make sure the path exists
-			NLMISC::CFile::createDirectoryTree(path);
-
-			// open the file for writing
-			FILE* f = nlfopen(getServiceLaunchCtrlFileName(serviceAlias, path, deferred).c_str(),"wt");
-			if (f==NULL) return false;
-
-			// write the text to the file
-			fprintf(f,"%s",txt.c_str());
-			fclose(f);
-
-			return true;
+			const auto launcherPrefix = runnerLauncherPrefix();
+			return aes_bridge::aes_runner_control(nel_bridge::bytes(launcherPrefix), nel_bridge::bytes(serviceAlias),
+				command == RunnerCommand::Launch, deferred, logExecutorWarning);
 		}
 
 		bool startService(const std::string &serviceAlias)
@@ -710,7 +575,7 @@ namespace ADMIN
 			}
 
 			// write the start command
-			bool ret = writeServiceLaunchCtrl(serviceAlias, false, LAUNCH_CTRL_START);
+			bool ret = writeServiceLaunchCtrl(serviceAlias, false, RunnerCommand::Launch);
 
 			return ret;
 		}
@@ -729,7 +594,7 @@ namespace ADMIN
 			// write the launch control to stop
 			if (_RegisteredServices.find(serviceAlias) != _RegisteredServices.end())
 			{
-				if (!writeServiceLaunchCtrl(serviceAlias, false, LAUNCH_CTRL_STOP))
+				if (!writeServiceLaunchCtrl(serviceAlias, false, RunnerCommand::Stop))
 				{
 					nlwarning("Failed to write launch control file for service '%s'", serviceAlias.c_str());
 					return false;
@@ -1319,7 +1184,7 @@ retry_pending_command_loop:
 			}
 
 			// write the deferred start command
-			if (!writeServiceLaunchCtrl(serviceAlias, true, LAUNCH_CTRL_START))
+			if (!writeServiceLaunchCtrl(serviceAlias, true, RunnerCommand::Launch))
 			{
 				log.displayNL("Failed to write deferred start control file to restart service '%s'", serviceAlias.c_str());
 				return true;

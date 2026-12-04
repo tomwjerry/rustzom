@@ -90,7 +90,7 @@ WindowStyle = "NONE";
 SaveFilesDirectory = ".";
 RRDVarPath = "graphs";
 RRDToolPath = "rrdtool";
-AESLauncherDir = ".";
+AESLauncherDir = "runner files";
 StartCommands = {
     "moduleManager.createModule AdminService as webPort=$port",
     "moduleManager.createModule StandardGateway gw",
@@ -158,7 +158,7 @@ StartCommands = {
         }
 
         # Simulate the runner with files only. The test service has no process or PID.
-        $runner = Join-Path $directory.FullName 'sample_service'
+        $runner = Join-Path $directory.FullName 'runner files/sample_service'
         $control = Join-Path $runner 'sample_service.launch_ctrl'
         $activated = Read-CommandResponse $stream ($sequence++) CCMD @('sample_service', 'activateService')
         if ($activated[0] -cne 'CMDR' -or $activated[2] -cnotmatch "Service 'sample_service' activated") {
@@ -167,7 +167,7 @@ StartCommands = {
         $null = Read-CommandResponse $stream ($sequence++) GCMD @('setShardStartMode observed on')
         $result.launch = Wait-ForRunnerControl $control 'LAUNCH'
         [IO.File]::WriteAllText((Join-Path $runner 'sample_service.state'), 'RUNNING')
-        [IO.File]::WriteAllText((Join-Path $runner 'sample_service.start_count'), '9')
+        [IO.File]::WriteAllText((Join-Path $runner 'sample_service.start_count'), " +9`r`n")
         $deadline = [DateTime]::UtcNow.AddSeconds(5)
         do {
             $runnerRows = Read-VectorResponse $stream ($sequence++) GS

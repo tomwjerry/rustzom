@@ -1,16 +1,63 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Based on aes_module.cpp, Copyright (C) 2010 Winch Gate Property Limited.
 
+mod runner;
 mod state;
 mod supervision;
 
 use nel::{Bytes, TextSink, emit_text};
+use runner::{RunnerCommand, RunnerFiles, RunnerStatus};
 use state::{ExecutorState, Order};
 use std::{ffi::c_void, path::PathBuf};
 use supervision::{Counters, Decision, Observation, Supervisor};
 
 type OrderSink = extern "C" fn(*mut c_void, Bytes, bool);
 type ShutdownSink = extern "C" fn(*mut c_void, Bytes, u32);
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn aes_runner_status(
+    launcher_prefix: Bytes,
+    alias: Bytes,
+    status: &mut RunnerStatus,
+) {
+    let runner = RunnerFiles::new(unsafe { launcher_prefix.as_slice() }, unsafe {
+        alias.as_slice()
+    });
+    *status = runner.map(|files| files.status()).unwrap_or_default();
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn aes_runner_control(
+    launcher_prefix: Bytes,
+    alias: Bytes,
+    launch: bool,
+    deferred: bool,
+    warn: TextSink,
+) -> bool {
+    let alias = unsafe { alias.as_slice() };
+    let command = if launch {
+        RunnerCommand::Launch
+    } else {
+        RunnerCommand::Stop
+    };
+    match RunnerFiles::new(unsafe { launcher_prefix.as_slice() }, alias)
+        .and_then(|files| files.write_control(command, deferred))
+    {
+        Ok(()) => true,
+        Err(error) => {
+            emit_text(
+                warn,
+                std::ptr::null_mut(),
+                format!(
+                    "write launch control for {}: {error}",
+                    String::from_utf8_lossy(alias)
+                )
+                .as_bytes(),
+            );
+            false
+        }
+    }
+}
 
 // Each handle is owned by a single NeL module or service entry. Inputs are
 // borrowed during the call, and output sinks only copy data into native storage.
