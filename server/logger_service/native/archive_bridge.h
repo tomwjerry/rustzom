@@ -56,6 +56,6 @@ struct Sink
 };
 
 extern "C" bool lgs_read_archive(nel_bridge::Bytes path, const Sink *sink, void *context,
-    nel_bridge::TextSink error, void *diagnostic);
+    nel_bridge::TextSink wire, void *wire_context, nel_bridge::TextSink error, void *diagnostic);
 extern "C" std::size_t lgs_recover_archives(nel_bridge::Bytes root, nel_bridge::TextSink warn, void *context);
 }

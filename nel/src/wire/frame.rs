@@ -3,7 +3,8 @@
 
 use std::{io, mem};
 
-/// Default receive limit in NeL's buffered socket.
+/// Default receive limit for NeL frames. NeL's buffered socket accepts up to
+/// `i32::MAX`; this crate keeps a smaller bound for its own connections.
 pub const DEFAULT_FRAME_LIMIT: u32 = 10 * 1024 * 1024;
 const HEADER_SIZE: usize = size_of::<u32>();
 

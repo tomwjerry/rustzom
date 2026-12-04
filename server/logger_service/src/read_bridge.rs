@@ -96,7 +96,13 @@ fn accepted(accepted: bool) -> io::Result<()> {
     }
 }
 
-fn load_archive(path: &[u8], sink: &ArchiveSink, context: *mut c_void) -> io::Result<()> {
+fn load_archive(
+    path: &[u8],
+    sink: &ArchiveSink,
+    context: *mut c_void,
+    wire: Option<TextSink>,
+    wire_context: *mut c_void,
+) -> io::Result<()> {
     let data = fs::read(archive_path(path)?)?;
     let archive = DecodedArchive::read(&data)?;
     for definition in &archive.definitions {
@@ -140,6 +146,11 @@ fn load_archive(path: &[u8], sink: &ArchiveSink, context: *mut c_void) -> io::Re
             Slice::from(values.as_slice()),
         ))?;
     }
+    if let Some(wire) = wire {
+        let mut bytes = Vec::new();
+        archive.to_wire(&mut bytes)?;
+        emit_text(wire, wire_context, &bytes);
+    }
     Ok(())
 }
 
@@ -150,10 +161,18 @@ unsafe extern "C" fn lgs_read_archive(
     path: Bytes,
     sink: &ArchiveSink,
     context: *mut c_void,
+    wire: Option<TextSink>,
+    wire_context: *mut c_void,
     error: TextSink,
     diagnostic: *mut c_void,
 ) -> bool {
-    match load_archive(unsafe { path.as_slice() }, sink, context) {
+    match load_archive(
+        unsafe { path.as_slice() },
+        sink,
+        context,
+        wire,
+        wire_context,
+    ) {
         Ok(()) => true,
         Err(failure) => {
             emit_text(error, diagnostic, failure.to_string().as_bytes());

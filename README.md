@@ -15,7 +15,8 @@ This workspace ports parts of the Ryzom admin, backup, logger, mail and forum, a
 | `server/backup_service/src/` | Backup file operations, request queue, stall state, replacement retries, read mode, peer heartbeat timing, and file-class lookup |
 | `server/backup_service/native/` | NeL service entry, native request and reply adapters, and peer networking |
 | `server/logger_service/src/` | Compact `.binlog` encoding and reading, atomic publication, and checkpoint recovery |
-| `server/logger_service/native/` | Logger module, NeL messaging, rotation scheduling, and decoded archive adapter to the existing LQL engine |
+| `server/logger_service/src/query/` | LQL engine: options, lexer/parser, value conversions and operators, time line, evaluation, and context expansion |
+| `server/logger_service/native/` | Logger module, NeL messaging, rotation scheduling, archive decoding, and query result rendering |
 | `server/mail_forum_service/src/` | Mailbox callbacks, sessions, archives, and incoming-mail polling |
 | `server/mail_forum_service/native/` | NeL service entry, callback adapters, console commands, shard statistics, and Hall of Fame startup |
 | `server/shard_unifier_service/src/` | Shard access rules, mainland selection, and cross-shard tell routing |
@@ -73,7 +74,7 @@ The smoke test checks saves, appends, empty saves, synchronous and asynchronous 
 
 The quickstart’s `lgs_unifier_01` and `lgs_unifier_02` entries both start `ryzom_logger_service.exe`. The Rust-backed executable is `build/Debug/ryzom_logger_service.exe`. It accepts the existing `logger_service.cfg` and uses the existing `LoggerService` module name. Set `-D RYZOM_BUILD_LOGGER_SERVICE=OFF` to skip this executable.
 
-Rust writes the compact parameter tables and event indexes for minute checkpoints, hourly archives, and the `saveLogs` command. It reads and validates archives for `loadLogs` and LQL, including checks on definition indexes, parameter values, and context depth. LQL evaluation and NeL messaging still use C++.
+Rust writes the compact parameter tables and event indexes for minute checkpoints, hourly archives, and the `saveLogs` command. It reads and validates archives for `loadLogs` and LQL, including checks on definition indexes, parameter values, and context depth. The LQL engine itself (options, lexer and parser, value conversions and operators, time line, evaluation and context expansion) lives in `server/logger_service/src/query/`; the C++ module keeps NeL messaging and renders each selected log line through a callback.
 
 On startup, Rust promotes each complete minute checkpoint to an hourly archive with the original timestamp and bytes. A filename collision preserves both archives under distinct names, and LQL can read multiple archives at that timestamp. Corrupt and unfinished files stay on disk. A checkpoint that could not be moved can be retried on the next start. Hourly rotation clears buffered logs and removes its own checkpoints only after the archive commits.
 
@@ -82,6 +83,18 @@ On startup, Rust promotes each complete minute checkpoint to an hourly archive w
 ```
 
 The logger smoke test compares archives in both directions against the C++ reference and exercises checkpoint recovery, a failed move, and a retry. It also checks that LQL reads two archives at the same timestamp and skips a corrupt archive. Rust unit tests cover typed parameter encodings, context markers, invalid indexes, and file naming.
+
+### Log query language
+
+The engine mirrors `code/ryzom/server/src/logger_service/log_query.{h,cpp}`, including its quirks: integer constants parse as base 10 (so `0x10` becomes 0), a `LONG` constant is clamped like a 32-bit `atol`, float to `uint32` conversion yields a `uint64`, a `like` predicate on `LogDate` produces an empty time line, type predicates never convert their reference, entity comparisons ignore the low 8 dynamic bits, and sheet ids converted to strings use the sheet name when known and `#<id>` otherwise. Logs still buffered in memory, and archive files decoded for rendering, are handed to the engine in the same archive wire form, so a selected file is read and decoded once per query.
+
+A few situations that are undefined in the legacy engine are handled explicitly instead of crashing:
+
+- A `LogDate` predicate whose constant cannot be read as a date is rejected with `Incompatible types`. With any operator other than `like`, the constant must be an integer: the legacy engine read the raw value union for floats and strings, which asserts in Debug builds and compares garbage in Release builds. `like` never reads its constant but still applies the legacy conversion check, so a sheet, entity or item constant is rejected where the legacy `init()` threw (the legacy build leaves that exception uncaught and loses the query). For example, `LogDate > notadate` blocks the legacy Debug executable on its assertion dialog; the port reports a query error instead.
+- A `ShardId` predicate whose constant has no defined numeric value is rejected with `Incompatible types`: a sheet, entity or item (a string names a shard).
+- An unterminated string constant and a `0x` prefix without digits are reported as query errors instead of reading past the query.
+
+Two file-walk details deliberately differ from the legacy engine. Every archive that overlaps the requested time line is read, including several archives that share a timestamp; the legacy walk keyed selected files by date and read only one of them. Each archive is also compiled again against its own definitions, while the legacy engine compiled the query once against the live definitions, so a query keeps working after a restart with archives written under older definitions.
 
 ## Mail and forum service
 
@@ -133,9 +146,13 @@ The database smoke test launches a disposable loopback MariaDB with TLS disabled
 
 The Windows builds for Admin and its executor, Backup, Logger, MFS, and Shard Unifier share one NeL networking adapter. Rust handles TCP socket I/O, frame length encoding and validation, binary and text `UN_SIDENT` payloads, and the five-second reconnect interval. Registration after a Naming Service restart uses the same `BindAddress` rules as initial registration.
 
-Rust owns the Naming Service client registry and outstanding requests. Its codec handles binary and text registration and re-registration, port queries, and peer announcements, removals, and acknowledgements. Existing C++ callers see a view of that registry in the original peer order. The C++ adapter delivers callbacks and pumps the connection through the existing NeL queues.
+Rust owns the Naming Service client registry and outstanding requests. Its codec handles binary and text registration and re-registration, port queries, and peer announcements, removals, and acknowledgements. Existing C++ callers see a view of that registry in the original peer order.
 
-NeL C++ still owns socket lifetimes, receive and send queues, and callback routing. The build applies the shared networking patches to generated copies of the NeL sources and links the Rust-backed Naming Service client adapter in each executable.
+`nel::naming_client::Client` is a Naming Service client with its own TCP connection, usable without the NeL C++ runtime. `register_service` and `register_service_with_id` return the assigned identifier, `resend_registration` follows a service restart, `reconnect` opens a new connection while keeping the registry and local services, `query_service_port` asks for a port, and `unregister_service` and `unregister_all_services` withdraw registrations. `lookup`, `lookup_all`, `lookup_id`, `lookup_alternate`, and `lookup_and_connect` resolve the announced peers. `update` returns `Registered`, `Updated`, and `Unregistered` events and acknowledges every removal itself; a service removed by the Naming Service also leaves the local set. Replies time out after 30 seconds by default, and `Options` also sets the stream format, frame limit, and connect timeout. A denial carries the service's reason, a request already in progress reports `WouldBlock`, and a lost connection is reported once, after which events already queued are still returned. A reply timeout closes the connection, because the next message could be the late reply.
+
+`cargo test -p nel -- --ignored` exercises the client against a live service named by `NEL_NAMING_SERVICE` (for example `127.0.0.1:50000`); it skips when the variable is unset. Set `NEL_NAMING_TEXT=1` to run the same exchange in text mode. It registers two clients, checks the peer announcements and removals, acknowledges a removal, resolves services, and allocates a port. The Debug Naming Service built from this checkout passes it in both modes.
+
+The C++ NeL runtime keeps the socket and callback plumbing that its other components share, so `CNamingClient` remains in `nel/native/naming_client.cpp`. It forwards every request to the Rust registry and codecs, delivers callbacks, and pumps the connection through the existing NeL queues. NeL C++ still owns socket lifetimes, receive and send queues, and callback routing. The build applies the shared networking patches to generated copies of the NeL sources and links that adapter in each executable.
 
 The `nel::wire` codec handles the buffered TCP length prefix, including partial reads and several frames arriving together. It decodes CMessage names and kinds in binary and text envelopes. Binary fields include integers, floats, booleans, byte strings and vectors, UTF-16 `ucstring` values, and stream versions. A text envelope exposes its payload as bytes.
 

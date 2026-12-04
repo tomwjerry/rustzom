@@ -35,6 +35,7 @@ pub(crate) struct DiskEntry {
     pub lists: Vec<Vec<u32>>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Value<'a> {
     Bits(u64),
     Text(&'a [u8]),
@@ -108,6 +109,17 @@ impl<'a> Reader<'a> {
                 })
             })
             .collect()
+    }
+
+    fn value(&mut self) -> io::Result<(u32, Value<'a>)> {
+        let kind = self.word()?;
+        let value = match kind {
+            0 | 2 | 3 | 6 => Value::Bits(u64::from(self.word()?)),
+            1 | 5 | 7 => Value::Bits(self.0.read_u64()?),
+            4 => Value::Text(self.0.read_string()?),
+            _ => return Err(invalid("unknown log parameter type")),
+        };
+        Ok((kind, value))
     }
 
     fn read_value(&mut self, expected: u32) -> io::Result<Value<'a>> {
@@ -208,6 +220,140 @@ impl<'a> DecodedArchive<'a> {
         };
         archive.validate_indexes()?;
         Ok(archive)
+    }
+
+    /// Serializes the decoded archive in the same uncompacted wire form as
+    /// `writeArchive`, so a file decoded for rendering can be queried without
+    /// being read a second time.
+    pub fn to_wire(&self, out: &mut impl Write) -> io::Result<()> {
+        write_count(out, self.definitions.len())?;
+        for definition in &self.definitions {
+            write_string(out, definition.name)?;
+            out.write_all(&[u8::from(definition.context)])?;
+            write_string(out, definition.text)?;
+            for params in [&definition.params, &definition.lists] {
+                write_count(out, params.len())?;
+                for param in params {
+                    write_string(out, param.id.name)?;
+                    write_word(out, param.id.kind)?;
+                    out.write_all(&[u8::from(param.list)])?;
+                }
+            }
+        }
+        for entry in &self.entries {
+            let definition = self
+                .definitions
+                .get(entry.kind as usize)
+                .ok_or_else(|| invalid("invalid log definition index"))?;
+            write_word(out, entry.shard)?;
+            write_string(out, definition.name)?;
+            write_word(out, entry.date)?;
+            write_count(out, entry.params.len())?;
+            for (param, &index) in definition.params.iter().zip(&entry.params) {
+                self.write_value(out, &param.id, index)?;
+            }
+            write_count(out, entry.lists.len())?;
+            for (param, list) in definition.lists.iter().zip(&entry.lists) {
+                write_count(out, list.len())?;
+                for &index in list {
+                    self.write_value(out, &param.id, index)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_value(&self, out: &mut impl Write, id: &ParamId<'a>, index: u32) -> io::Result<()> {
+        let value = self
+            .tables
+            .get(id)
+            .and_then(|values| values.get(usize::try_from(index).ok()?))
+            .ok_or_else(|| invalid("log parameter table is missing a value"))?;
+        write_word(out, id.kind)?;
+        match (id.kind, value) {
+            (4, Value::Text(text)) => write_string(out, text),
+            (0 | 2 | 3 | 6, Value::Bits(bits)) => write_word(out, *bits as u32),
+            (1 | 5 | 7, Value::Bits(bits)) => out.write_all(&bits.to_le_bytes()),
+            _ => Err(invalid("log parameter value does not match its definition")),
+        }
+    }
+
+    // The adapter keeps logs that are still in memory in the same uncompacted
+    // wire form as writeArchive: definitions, then one shard ID and complete log
+    // record per entry. Scalar tables are keyed by the value type, as storeLog
+    // does; list tables keep the declared list parameter type.
+    pub fn from_wire(wire: &'a [u8]) -> io::Result<Self> {
+        let mut reader = Reader::new(wire);
+        let definitions = reader.definitions()?;
+        let mut names = BTreeMap::new();
+        for (index, definition) in definitions.iter().enumerate() {
+            names.entry(definition.name).or_insert(index);
+        }
+        let mut entries = Vec::new();
+        let mut tables = BTreeMap::new();
+        let mut depth = 0;
+        while !reader.0.remaining().is_empty() {
+            let shard = reader.word()?;
+            let name = reader.0.read_string()?;
+            let date = reader.word()?;
+            let &kind = names
+                .get(name)
+                .ok_or_else(|| invalid("log name has no definition"))?;
+            let definition = &definitions[kind];
+            let mut entry = DiskEntry {
+                kind: kind as u32,
+                date,
+                depth: log_depth(&mut depth, date)?,
+                shard,
+                params: Vec::with_capacity(definition.params.len()),
+                lists: Vec::with_capacity(definition.lists.len()),
+            };
+            if reader.count(5)? != definition.params.len() {
+                return Err(invalid("incorrect scalar log parameter count"));
+            }
+            for param in &definition.params {
+                let (value_kind, value) = reader.value()?;
+                let index = store_decoded(
+                    tables
+                        .entry(ParamId {
+                            name: param.id.name,
+                            kind: value_kind,
+                        })
+                        .or_default(),
+                    value,
+                )?;
+                entry.params.push(index);
+            }
+            if reader.count(5)? != definition.lists.len() {
+                return Err(invalid("incorrect log list count"));
+            }
+            for param in &definition.lists {
+                let count = reader.count(5)?;
+                let table = tables.entry(param.id).or_default();
+                let mut indexes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let (_, value) = reader.value()?;
+                    indexes.push(store_decoded(table, value)?);
+                }
+                entry.lists.push(indexes);
+            }
+            entries.push(entry);
+        }
+        let archive = Self {
+            definitions,
+            entries,
+            tables,
+        };
+        archive.validate_indexes()?;
+        Ok(archive)
+    }
+
+    /// Look up a parameter table without constructing a borrowed key.
+    pub(crate) fn table(&self, name: &[u8], kind: u32) -> Option<&[Value<'a>]> {
+        self.tables
+            .iter()
+            .find(|(id, _)| id.name == name && id.kind == kind)
+            .map(|(_, values)| values.as_slice())
     }
 
     fn validate_indexes(&self) -> io::Result<()> {
@@ -331,6 +477,12 @@ fn store_value<'a>(table: &mut Vec<&'a [u8]>, value: &'a [u8]) -> io::Result<u32
     Ok(index)
 }
 
+fn store_decoded<'a>(table: &mut Vec<Value<'a>>, value: Value<'a>) -> io::Result<u32> {
+    let index = count_word(table.len())?;
+    table.push(value);
+    Ok(index)
+}
+
 fn count_word(count: usize) -> io::Result<u32> {
     i32::try_from(count)
         .map(|count| count as u32)
@@ -339,6 +491,11 @@ fn count_word(count: usize) -> io::Result<u32> {
 
 fn write_word(out: &mut impl Write, value: u32) -> io::Result<()> {
     out.write_all(&value.to_le_bytes())
+}
+
+fn write_string(out: &mut impl Write, text: &[u8]) -> io::Result<()> {
+    write_count(out, text.len())?;
+    out.write_all(text)
 }
 
 fn write_count(out: &mut impl Write, count: usize) -> io::Result<()> {
@@ -444,6 +601,48 @@ mod tests {
         assert_eq!(actual, expected);
         assert!(Archive::from_wire(&wire[..wire.len() - 1]).is_err());
         let decoded = DecodedArchive::read(&actual).unwrap();
+        // The in-memory query decodes the same wire form without a trip through
+        // an archive file; both decoders must agree entry for entry.
+        let from_wire = DecodedArchive::from_wire(&wire).unwrap();
+        assert_eq!(from_wire.definitions.len(), decoded.definitions.len());
+        for (left, right) in from_wire.definitions.iter().zip(&decoded.definitions) {
+            assert_eq!(left.name, right.name);
+            assert_eq!(left.params.len(), right.params.len());
+            assert_eq!(left.lists.len(), right.lists.len());
+            for (left, right) in left.params.iter().zip(&right.params) {
+                assert_eq!(left.id.name, right.id.name);
+                assert_eq!(left.id.kind, right.id.kind);
+            }
+        }
+        assert_eq!(from_wire.entries.len(), decoded.entries.len());
+        for (left, right) in from_wire.entries.iter().zip(&decoded.entries) {
+            assert_eq!(left.kind, right.kind);
+            assert_eq!(left.date, right.date);
+            assert_eq!(left.depth, right.depth);
+            assert_eq!(left.shard, right.shard);
+            assert_eq!(left.params, right.params);
+            assert_eq!(left.lists, right.lists);
+        }
+        // A decoded file can be handed back to the query engine as a wire.
+        let mut roundtrip_wire = Vec::new();
+        decoded.to_wire(&mut roundtrip_wire).unwrap();
+        let roundtrip = DecodedArchive::from_wire(&roundtrip_wire).unwrap();
+        assert_eq!(roundtrip.definitions.len(), decoded.definitions.len());
+        for (left, right) in roundtrip.definitions.iter().zip(&decoded.definitions) {
+            assert_eq!(
+                (left.name, left.text, left.context),
+                (right.name, right.text, right.context)
+            );
+        }
+        assert_eq!(roundtrip.entries.len(), decoded.entries.len());
+        for (left, right) in roundtrip.entries.iter().zip(&decoded.entries) {
+            assert_eq!(
+                (left.kind, left.date, left.depth, left.shard),
+                (right.kind, right.date, right.depth, right.shard)
+            );
+            assert_eq!(left.params, right.params);
+            assert_eq!(left.lists, right.lists);
+        }
         assert_eq!(decoded.entries.len(), 3);
         assert_eq!(decoded.entries[1].lists, [vec![1, 2]]);
         assert_eq!(decoded.entries[1].depth, 1);

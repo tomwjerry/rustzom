@@ -6,6 +6,7 @@ mod binary;
 mod frame;
 mod message;
 pub(crate) mod naming;
+pub use self::naming::{Address, Service};
 mod peer;
 mod text;
 

@@ -115,9 +115,14 @@ impl Client {
                         addresses: Vec::new(),
                     },
                 };
+                let own_service = self.own_id == Some(id);
+                self.forget_local(id);
+                if own_service {
+                    self.own_id = None;
+                }
                 received.changes.push(Change::Removed {
                     service,
-                    own_service: self.own_id == Some(id),
+                    own_service,
                 });
             }
         }
@@ -136,6 +141,30 @@ impl Client {
             }
         }
         changes
+    }
+
+    /// The registry in the order the Naming Service reported it.
+    pub fn peers(&self) -> &[Service] {
+        &self.peers
+    }
+
+    /// Services this client registered, ordered by identifier.
+    pub fn locals(&self) -> impl Iterator<Item = (u16, &[u8])> {
+        self.locals.iter().map(|(&id, name)| (id, name.as_slice()))
+    }
+
+    /// The first address of the first service with this name that has one.
+    pub fn first(&self, name: &[u8]) -> Option<Address> {
+        self.peers
+            .iter()
+            .filter(|peer| peer.name == name)
+            .find_map(|peer| peer.addresses.first().copied())
+    }
+
+    /// Record a service that registered again after a Naming Service restart.
+    pub fn remember_local(&mut self, name: &[u8], id: u16) {
+        self.locals.insert(id, name.to_vec());
+        self.own_id = Some(id);
     }
 
     pub fn lookup(&self, name: &[u8]) -> Vec<Address> {
@@ -240,6 +269,48 @@ mod tests {
                 ..
             }]
         ));
+        assert!(client.first_local().is_none());
+    }
+
+    #[test]
+    fn a_service_removed_by_the_naming_service_leaves_the_local_set() {
+        let mut client = Client::default();
+        assert!(client.register(b"MFS", 0));
+        client
+            .receive(Incoming::Registered {
+                id: 128,
+                peers: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(client.take_reply(), Some(Ok(128)));
+        assert!(client.register(b"EGS", 0));
+        client
+            .receive(Incoming::Registered {
+                id: 129,
+                peers: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(client.take_reply(), Some(Ok(129)));
+        assert_eq!(client.locals().count(), 2);
+
+        let received = client
+            .receive(Incoming::Unregister {
+                id: 129,
+                name: b"EGS".to_vec(),
+            })
+            .unwrap();
+        assert!(matches!(
+            received.changes.as_slice(),
+            [Change::Removed {
+                own_service: true,
+                ..
+            }]
+        ));
+        assert_eq!(
+            client.locals().collect::<Vec<_>>(),
+            [(128, b"MFS".as_slice())]
+        );
+        assert_eq!(client.first_local(), Some(128));
     }
 
     #[test]

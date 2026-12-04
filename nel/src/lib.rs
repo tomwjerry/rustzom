@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod naming;
+pub mod naming_client;
 mod naming_ffi;
 mod network_ffi;
 #[cfg(windows)]

@@ -4,8 +4,9 @@
 
 use super::{BinaryReader, BinaryWriter, StreamFormat, TextReader, binary::string_len};
 use std::{
+    fmt,
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 const IPV4_FAMILY: u8 = 2;
@@ -15,17 +16,19 @@ const IPV6_FAMILY: u8 = 23;
 const IPV6_FAMILY: u8 = 10;
 const NULL_FAMILY: u8 = 255;
 
+/// A NeL service address. The native class also represents an absent address.
+///
 /// NeL stores IPv4 addresses in the IPv4-mapped IPv6 representation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(C)]
-pub(crate) struct Address {
+pub struct Address {
     octets: [u8; 16],
     port: u16,
     present: bool,
 }
 
 impl Address {
-    fn new(ip: Option<IpAddr>, port: u16) -> Self {
+    fn from_ip(ip: Option<IpAddr>, port: u16) -> Self {
         let octets = match ip {
             Some(IpAddr::V4(ip)) => ip.to_ipv6_mapped().octets(),
             Some(IpAddr::V6(ip)) => ip.octets(),
@@ -38,7 +41,27 @@ impl Address {
         }
     }
 
-    fn ip(self) -> Option<IpAddr> {
+    /// The address of a socket endpoint.
+    pub fn from_socket_addr(address: SocketAddr) -> Self {
+        Self::from_ip(Some(address.ip()), address.port())
+    }
+
+    /// The socket endpoint to connect to, or None for an absent address.
+    pub fn socket_addr(self) -> Option<SocketAddr> {
+        Some(SocketAddr::new(self.ip()?, self.port))
+    }
+
+    /// The port, which is meaningful even for an absent address.
+    pub fn port(self) -> u16 {
+        self.port
+    }
+
+    /// An absent address has no IP endpoint but keeps its port field on the wire.
+    pub fn is_present(self) -> bool {
+        self.present
+    }
+
+    pub fn ip(self) -> Option<IpAddr> {
         self.present.then(|| {
             let ip = Ipv6Addr::from(self.octets);
             match ip.to_ipv4_mapped() {
@@ -49,11 +72,39 @@ impl Address {
     }
 }
 
+impl fmt::Display for Address {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.socket_addr() {
+            Some(address) => address.fmt(formatter),
+            None => write!(formatter, "null:{}", self.port),
+        }
+    }
+}
+
+impl From<SocketAddr> for Address {
+    fn from(address: SocketAddr) -> Self {
+        Self::from_socket_addr(address)
+    }
+}
+
+/// One service in the registry reported by the Naming Service.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Service {
+pub struct Service {
     pub id: u16,
     pub name: Vec<u8>,
     pub addresses: Vec<Address>,
+}
+
+impl Service {
+    /// The service name as stored on the wire, which need not be UTF-8.
+    pub fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    /// The first address, which native lookups use.
+    pub fn address(&self) -> Option<Address> {
+        self.addresses.first().copied()
+    }
 }
 
 pub(crate) enum Incoming {
@@ -168,7 +219,7 @@ impl<'a> Fields<'a> {
                     NULL_FAMILY => None,
                     _ => return Err(invalid("unknown Naming Service address family")),
                 };
-                Ok(Address::new(ip, fields.read_u16()?))
+                Ok(Address::from_ip(ip, fields.read_u16()?))
             }
             Self::Text(fields) => {
                 let ip = match fields.read_string()? {
@@ -182,7 +233,7 @@ impl<'a> Fields<'a> {
                 };
                 let port = u16::try_from(fields.read_u32()?)
                     .map_err(|_| invalid("invalid Naming Service port"))?;
-                Ok(Address::new(ip, port))
+                Ok(Address::from_ip(ip, port))
             }
         }
     }
@@ -260,9 +311,9 @@ mod tests {
     #[test]
     fn registration_uses_the_native_name_address_vector_and_service_id_order() {
         let addresses = [
-            Address::new(Some(Ipv4Addr::LOCALHOST.into()), 43980),
-            Address::new(Some(Ipv6Addr::LOCALHOST.into()), 43981),
-            Address::new(None, 0),
+            Address::from_ip(Some(Ipv4Addr::LOCALHOST.into()), 43980),
+            Address::from_ip(Some(Ipv6Addr::LOCALHOST.into()), 43981),
+            Address::from_ip(None, 0),
         ];
         let mut binary = b"\x03\0\0\0MFS\x03\0\0\0\x02\x7f\0\0\x01\xcc\xab".to_vec();
         binary.push(IPV6_FAMILY);
@@ -293,8 +344,14 @@ mod tests {
             [Service {
                 id: 129,
                 name: b"EGS".to_vec(),
-                addresses: vec![Address::new(Some(Ipv4Addr::LOCALHOST.into()), 43980)],
+                addresses: vec![Address::from_ip(Some(Ipv4Addr::LOCALHOST.into()), 43980)],
             }]
+        );
+        assert_eq!(peers[0].name(), b"EGS");
+        assert!(
+            peers[0]
+                .address()
+                .is_some_and(|address| address.is_present())
         );
         assert!(decode(b"RG", &body[..body.len() - 1], StreamFormat::Binary).is_err());
         let Incoming::Broadcast(text_peers) = decode(

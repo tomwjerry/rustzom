@@ -2,6 +2,8 @@
 // Based on log_storage.h, Copyright (C) 2010 Winch Gate Property Limited.
 
 mod archive;
+mod query;
+mod query_bridge;
 mod read_bridge;
 mod recovery;
 
@@ -15,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn archive_path(raw: &[u8]) -> io::Result<&Path> {
+pub(crate) fn archive_path(raw: &[u8]) -> io::Result<&Path> {
     std::str::from_utf8(raw)
         .map(Path::new)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))

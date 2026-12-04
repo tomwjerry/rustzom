@@ -20,7 +20,9 @@
 #include "nel/misc/types_nl.h"
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <list>
+#include <memory>
 #include <time.h>
 #include "nel/misc/time_nl.h"
 #include "nel/misc/thread.h"
@@ -38,9 +40,9 @@
 #include "game_share/shard_names.h"
 
 #include "logger_service.h"
-#include "log_query.h"
 #include "log_storage.h"
 #include "archive_bridge.h"
+#include "query_bridge.h"
 
 #ifdef NL_OS_WINDOWS
 #	ifndef NL_COMP_MINGW
@@ -175,12 +177,127 @@ namespace
 		});
 	}
 
-	bool readArchive(const string &filename, CLogStorage &storage)
+	// Resolvers receive a context pointer but do not need any state today.
+	struct CQueryResolverContext
+	{
+	};
+
+	bool querySheetId(void *, nel_bridge::Bytes name, uint32 *value) noexcept
+	{
+		*value = CSheetId(nel_bridge::string(name)).asInt();
+		return true;
+	}
+
+	bool querySheetName(void *, uint32 id, nel_bridge::TextSink sink, void *output) noexcept
+	{
+		const std::string name = CSheetId(id).toString();
+		sink(output, nel_bridge::bytes(name));
+		return true;
+	}
+
+	bool querySheetText(void *, uint32 id, nel_bridge::TextSink sink, void *output) noexcept
+	{
+		const std::string name = CSheetId(id).toString(true);
+		sink(output, nel_bridge::bytes(name));
+		return true;
+	}
+
+	bool queryDate(void *, nel_bridge::Bytes text, uint32 *value) noexcept
+	{
+		struct tm date;
+		memset(&date, 0, sizeof(date));
+		sscanf(nel_bridge::string(text).c_str(), "%i-%i-%i %i:%i:%i",
+			&date.tm_year,
+			&date.tm_mon,
+			&date.tm_mday,
+			&date.tm_hour,
+			&date.tm_min,
+			&date.tm_sec);
+		date.tm_year -= 1900;
+		date.tm_mon -= 1;
+		date.tm_isdst = -1;
+		*value = static_cast<uint32>(mktime(&date));
+		return true;
+	}
+
+	bool queryShardId(void *, nel_bridge::Bytes name, uint32 *value) noexcept
+	{
+		*value = CShardNames::getInstance().getShardId(nel_bridge::string(name));
+		return true;
+	}
+
+	extern "C" void queryWarning(void *, nel_bridge::Bytes text) noexcept
+	{
+		nlwarning("%s", nel_bridge::string(text).c_str());
+	}
+
+	lgs_query::Resolvers queryResolvers()
+	{
+		return { querySheetId, querySheetName, querySheetText, queryDate, queryShardId };
+	}
+
+	struct CQueryDefinitions
+	{
+		std::deque<std::string> Strings;
+		std::vector<lgs_query::Definition> Definitions;
+		std::vector<std::vector<lgs_query::Param>> Params;
+		std::vector<std::vector<lgs_query::Param>> Lists;
+
+		nel_bridge::Bytes keep(const std::string &text)
+		{
+			Strings.push_back(text);
+			return nel_bridge::bytes(Strings.back());
+		}
+
+		lgs_query::Slice<lgs_query::Definition> view() const
+		{
+			return { Definitions.data(), Definitions.size() };
+		}
+	};
+
+	void queryDefinitions(const TLogDefinitions &definitions, CQueryDefinitions &set)
+	{
+		set.Params.resize(definitions.size());
+		set.Lists.resize(definitions.size());
+		set.Definitions.resize(definitions.size());
+		for (std::size_t i = 0; i < definitions.size(); ++i)
+		{
+			const LGS::TLogDefinition &definition = definitions[i];
+			set.Params[i].reserve(definition.getParams().size());
+			for (std::size_t j = 0; j < definition.getParams().size(); ++j)
+			{
+				const LGS::TParamDesc &param = definition.getParams()[j];
+				set.Params[i].push_back({ set.keep(param.getName()), param.getType().asIndex() });
+			}
+			set.Lists[i].reserve(definition.getListParams().size());
+			for (std::size_t j = 0; j < definition.getListParams().size(); ++j)
+			{
+				const LGS::TParamDesc &param = definition.getListParams()[j];
+				set.Lists[i].push_back({ set.keep(param.getName()), param.getType().asIndex() });
+			}
+			set.Definitions[i] = {
+				set.keep(definition.getLogName()),
+				{ set.Params[i].data(), set.Params[i].size() },
+				{ set.Lists[i].data(), set.Lists[i].size() },
+			};
+		}
+	}
+
+	extern "C" void collectArchiveWire(void *context, nel_bridge::Bytes bytes) noexcept
+	{
+		auto *wire = static_cast<std::vector<uint8> *>(context);
+		wire->assign(bytes.data, bytes.data + bytes.size);
+	}
+
+	// The optional wire is the archive in TLogInfos form, built from the same
+	// decode, so a query does not have to read and decode the file again.
+	bool readArchive(const string &filename, CLogStorage &storage, std::vector<uint8> *wire = nullptr)
 	{
 		CLogStorage decoded;
 		const lgs_archive::Sink sink{loadDefinition, loadEntry, loadTable};
 		string error;
-		if (!lgs_archive::lgs_read_archive(nel_bridge::bytes(filename), &sink, &decoded, nel_bridge::assign_text, &error))
+		if (!lgs_archive::lgs_read_archive(nel_bridge::bytes(filename), &sink, &decoded,
+			wire ? collectArchiveWire : nullptr, wire, nel_bridge::assign_text, &error))
 		{
 			nlwarning("Logger archive '%s': %s", filename.c_str(), error.c_str());
 			return false;
@@ -711,6 +828,16 @@ public:
 		}
 	}
 
+	void serializeLogInfos(TLogInfos::const_iterator begin, CMemStream &wire) const
+	{
+		nlWrite(wire, serialCont, _LogDefs);
+		for (auto it = begin; it != _LogInfos.cend(); ++it)
+		{
+			nlWrite(wire, serial, it->ShardId);
+			nlWrite(wire, serial, it->LogInfo);
+		}
+	}
+
 	bool writeArchive(TLogInfos::const_iterator begin, bool minutely, std::string &filename) const
 	{
 		filename.clear();
@@ -729,12 +856,7 @@ public:
 		try
 		{
 			CMemStream wire;
-			nlWrite(wire, serialCont, _LogDefs);
-			for (auto it = begin; it != _LogInfos.cend(); ++it)
-			{
-				nlWrite(wire, serial, it->ShardId);
-				nlWrite(wire, serial, it->LogInfo);
-			}
+			serializeLogInfos(begin, wire);
 			const auto root = CLogStorage::getLogRoot();
 			std::string error;
 			if (!lgs_write_archive(nel_bridge::bytes(root), nel_bridge::bytes(stamp), minutely,
@@ -944,159 +1066,145 @@ public:
 		}
 	}
 
-	void queryLogs(const std::string queryString, const CLogStorage &ls, list<string> &result, uint32 &totalLogParsed, uint32 &totalLogSelected, uint32 &totalLogOutput)
+	struct CQueryRenderContext
 	{
-		uint32 now= CTime::getSecondsSince1970();
-		CQueryParser qp(ls._LogDefs);
-		CQueryParser::TParserResult pr = qp.parseQuery(queryString, false);
+		const CLogStorage *Storage;
+		uint32 Now;
+		list<string> *Result;
+	};
 
-		if (pr.QueryTree.get() != NULL)
+	static bool queryRenderEntry(void *context, uint32 id) noexcept
+	{
+		CQueryRenderContext &render = *static_cast<CQueryRenderContext *>(context);
+		const CLogStorage &ls = *render.Storage;
+		if (id >= ls._DiskLogEntries.size())
+			return false;
+
+		const CLogStorage::TDiskLogEntry &dle = ls._DiskLogEntries[id];
+		const LGS::TLogDefinition &logDef = ls._LogDefs[dle.LogType];
+
+		CSString logLine;
+		logLine.reserve(256);
+
+		string shardName = CShardNames::getInstance().getShardName(dle.ShardId);
+		if (shardName.empty())
+			logLine << "ShardId="<<dle.ShardId<<":";
+		else
+			logLine << "ShardId="<<shardName<<":";
+
+		for (uint i=0; i<dle.ContextStack; ++i)
+			logLine << "\t";
+
+
+		if (dle.LogDate == 0)
+			logLine << "OpenContext "<<logDef.getLogName()<<":"<<logDef.getLogText()<<":";
+		else if (dle.LogDate == ~0)
+			logLine << "CloseContext "<<logDef.getLogName()<<":";
+		else
+			logLine << formatDate(dle.LogDate)<< "("<<CTime::getHumanRelativeTime(render.Now-dle.LogDate)<< "):"<<logDef.getLogName()<<":"<<logDef.getLogText()<<":";
+
+		for (uint j=0; j<dle.ParamIndex.size(); ++j)
 		{
-			totalLogParsed += (uint32)ls._DiskLogEntries.size();
-			TLogEntries logs = pr.QueryTree->evalNode(ls);
-			totalLogSelected += (uint32)logs.size();
+			const LGS::TParamDesc &paramDesc = logDef.getParams()[j];
+			CLogStorage::TLogParamId lpi;
+			lpi.ParamName = paramDesc.getName();
+			lpi.ParamType = paramDesc.getType();
+			nlassert(ls._ParamTables.find(lpi) != ls._ParamTables.end());
+			if (lpi.ParamType == LGS::TSupportedParamType::spt_string)
+				logLine << " "<<paramDesc.getName()<<"=\""<<ls._ParamTables.find(lpi)->second[dle.ParamIndex[j]].toString()<<"\"";
+			else
+				logLine << " "<<paramDesc.getName()<<"="<<ls._ParamTables.find(lpi)->second[dle.ParamIndex[j]].toString();
+		}
+		for (uint j=0; j<dle.ListParamIndex.size(); ++j)
+		{
+			const LGS::TParamDesc &paramDesc = logDef.getListParams()[j];
+			CLogStorage::TLogParamId lpi;
+			lpi.ParamName = paramDesc.getName();
+			lpi.ParamType = paramDesc.getType();
+			nlassert(ls._ParamTables.find(lpi) != ls._ParamTables.end());
+			logLine << " "<<paramDesc.getName()<<"=";
 
-			// add the context log to the selection
-			vector<uint32> contextLogs;
-			TLogEntries::iterator first(logs.begin()), last(logs.end());
-			for (; first != last; ++first)
+			for (uint k=0; k<dle.ListParamIndex[j].size(); ++k)
 			{
-				uint32 id = *first;
-				const CLogStorage::TDiskLogEntry &dle = ls._DiskLogEntries[id];
-
-				uint32 stackSize = dle.ContextStack;
-				uint32 lowerStackSize = dle.ContextStack;
-				// select opening logs
-				while (stackSize > 0 && id > 0)
-				{
-					--id;
-					if (ls._DiskLogEntries[id].LogDate == 0)
-					{
-						if (stackSize == lowerStackSize || pr.FullContext)
-							contextLogs.push_back(id);
-						--stackSize;
-						lowerStackSize = min(lowerStackSize, stackSize);
-					}
-					else if (ls._DiskLogEntries[id].LogDate == ~0)
-					{
-						++stackSize;
-
-						if (pr.FullContext)
-							contextLogs.push_back(id);
-					}
-					else if (pr.FullContext)
-					{
-						contextLogs.push_back(id);
-					}
-				}
-				// select closing logs
-				id = *first;
-				stackSize = dle.ContextStack;
-				lowerStackSize = dle.ContextStack;
-				while (stackSize > 0 && id < ls._DiskLogEntries.size()-1)
-				{
-					++id;
-					if (ls._DiskLogEntries[id].LogDate == 0)
-					{
-						++stackSize;
-						if (pr.FullContext)
-							contextLogs.push_back(id);
-					}
-					else if (ls._DiskLogEntries[id].LogDate == ~0)
-					{
-						if (stackSize == lowerStackSize || pr.FullContext)
-							contextLogs.push_back(id);
-						--stackSize;
-						lowerStackSize = min(lowerStackSize, stackSize);
-					}
-					else if (pr.FullContext)
-					{
-						contextLogs.push_back(id);
-					}
-				}
-			}
-
-			// insert the selected context
-			logs.insert(contextLogs.begin(), contextLogs.end());
-
-			totalLogOutput += (uint32)logs.size();
-
-			// output the final log selection
-			first = logs.begin();
-			last = logs.end();
-			for (; first != last; ++first)
-			{
-				uint32 id = *first;
-				const CLogStorage::TDiskLogEntry &dle = ls._DiskLogEntries[id];
-				const LGS::TLogDefinition &logDef = ls._LogDefs[dle.LogType];
-
-				CSString logLine;
-				logLine.reserve(256);
-
-				string shardName = CShardNames::getInstance().getShardName(dle.ShardId);
-				if (shardName.empty())
-					logLine << "ShardId="<<dle.ShardId<<":";
+				if (lpi.ParamType == LGS::TSupportedParamType::spt_string)
+					logLine << "\""<<ls._ParamTables.find(lpi)->second[dle.ListParamIndex[j][k]].toString()<<"\"";
 				else
-					logLine << "ShardId="<<shardName<<":";
-
-				for (uint i=0; i<dle.ContextStack; ++i)
-					logLine << "	";
-
-
-				if (dle.LogDate == 0)
-					logLine << "OpenContext "<<logDef.getLogName()<<":"<<logDef.getLogText()<<":";
-				else if (dle.LogDate == ~0)
-					logLine << "CloseContext "<<logDef.getLogName()<<":";
-				else
-					logLine << formatDate(dle.LogDate)<< "("<<CTime::getHumanRelativeTime(now-dle.LogDate)<<"):"<<logDef.getLogName()<<":"<<logDef.getLogText()<<":";
-
-				for (uint j=0; j<dle.ParamIndex.size(); ++j)
-				{
-					const LGS::TParamDesc &paramDesc = logDef.getParams()[j];
-					CLogStorage::TLogParamId lpi;
-					lpi.ParamName = paramDesc.getName();
-					lpi.ParamType = paramDesc.getType();
-					nlassert(ls._ParamTables.find(lpi) != ls._ParamTables.end());
-					if (lpi.ParamType == LGS::TSupportedParamType::spt_string)
-						logLine << " "<<paramDesc.getName()<<"=\""<<ls._ParamTables.find(lpi)->second[dle.ParamIndex[j]].toString()<<"\"";
-					else
-						logLine << " "<<paramDesc.getName()<<"="<<ls._ParamTables.find(lpi)->second[dle.ParamIndex[j]].toString();
-				}
-				for (uint j=0; j<dle.ListParamIndex.size(); ++j)
-				{
-					const LGS::TParamDesc &paramDesc = logDef.getListParams()[j];
-					CLogStorage::TLogParamId lpi;
-					lpi.ParamName = paramDesc.getName();
-					lpi.ParamType = paramDesc.getType();
-					nlassert(ls._ParamTables.find(lpi) != ls._ParamTables.end());
-					logLine << " "<<paramDesc.getName()<<"=";
-
-					for (uint k=0; k<dle.ListParamIndex[j].size(); ++k)
-					{
-						if (lpi.ParamType == LGS::TSupportedParamType::spt_string)
-							logLine << "\""<<ls._ParamTables.find(lpi)->second[dle.ListParamIndex[j][k]].toString()<<"\"";
-						else
-							logLine << ls._ParamTables.find(lpi)->second[dle.ListParamIndex[j][k]].toString();
-						if (k < dle.ListParamIndex[j].size()-1)
-							logLine << ", ";
-					}
-				}
-				result.push_back(string());
-				result.back().swap(logLine);
+					logLine << ls._ParamTables.find(lpi)->second[dle.ListParamIndex[j][k]].toString();
+				if (k < dle.ListParamIndex[j].size()-1)
+					logLine << ", ";
 			}
 		}
+		render.Result->push_back(string());
+		render.Result->back().swap(logLine);
+		return true;
+	}
+
+	void reportQueryError(const std::string &query, uint32 position, const std::string &error)
+	{
+		_QueryStatus.write(TThreadStatus(qs_log, toString("Error will parsing query near char %u : %s", position+1, error.c_str())));
+		_QueryStatus.write(TThreadStatus(qs_log, query));
+		CSString caret;
+		for (uint i=0; i<position; ++i)
+			caret << " ";
+		caret << "^";
+		_QueryStatus.write(TThreadStatus(qs_log, caret));
+	}
+
+	bool queryLogsWire(const std::string &queryString, nel_bridge::Bytes wire, const CLogStorage &ls,
+		list<string> &result, uint32 &totalLogParsed, uint32 &totalLogSelected, uint32 &totalLogOutput)
+	{
+		const uint32 now = CTime::getSecondsSince1970();
+		CQueryRenderContext render{ &ls, now, &result };
+		const lgs_query::Output output{ queryRenderEntry };
+		lgs_query::Counts counts{};
+		CQueryResolverContext resolverContext{};
+		const lgs_query::Resolvers resolvers = queryResolvers();
+		std::string error;
+		uint32 errorPosition = 0;
+		if (!lgs_query::lgs_query_run_wire(nel_bridge::bytes(queryString), now, wire,
+			&resolvers, &resolverContext, &output, &render, &counts, queryWarning, nullptr,
+			nel_bridge::assign_text, &error, &errorPosition))
+		{
+			// Report it like the legacy parser errors, and drop the query so a
+			// partial result is never written as if it were complete.
+			reportQueryError(queryString, errorPosition, error);
+			return false;
+		}
+		totalLogParsed += counts.parsed;
+		totalLogSelected += counts.selected;
+		totalLogOutput += counts.output;
+		return true;
 	}
 
 	void executeQuery(std::string query, uint32 queryNumber)
 	{
-		CQueryParser optionsQp(_LogDefs);
-		CQueryParser::TParserResult queryOptions = optionsQp.parseQuery(query, true);
-
 		_QueryStatus.write(TThreadStatus(qs_pop_state, "ErrorWritingQueryResult"));
 		_QueryStatus.write(TThreadStatus(qs_lql_state, toString("Starting executing query %u", queryNumber)));
 
+		// Compile once against the live definitions for the options and the time
+		// line; every archive is compiled again against its own definitions.
+		CQueryDefinitions definitions;
+		queryDefinitions(_LogDefs, definitions);
+		lgs_query::Slice<lgs_query::Definition> definitionView = definitions.view();
+		CQueryResolverContext resolverContext{};
+		const lgs_query::Resolvers resolvers = queryResolvers();
+		std::string queryError;
+		uint32 queryErrorPosition = 0;
+		lgs_query::Query *queryHandle = lgs_query::lgs_query_compile(
+			nel_bridge::bytes(query), CTime::getSecondsSince1970(), &definitionView,
+			&resolvers, &resolverContext, queryWarning, nullptr,
+			nel_bridge::assign_text, &queryError, &queryErrorPosition);
+		if (queryHandle == nullptr)
+		{
+			reportQueryError(query, queryErrorPosition, queryError);
+			return;
+		}
+		std::unique_ptr<lgs_query::Query, void (*)(lgs_query::Query *)> queryGuard(queryHandle, lgs_query::lgs_query_free);
+
 		// prepare the output file
-		string outputFile = queryOptions.OutputPrefix+LogQueryResultFile.get();
+		std::string outputPrefix;
+		lgs_query::lgs_query_output_prefix(queryHandle, nel_bridge::assign_text, &outputPrefix);
+		string outputFile = outputPrefix+LogQueryResultFile.get();
 		FILE *fp = nlfopen(outputFile, "wt");;
 		if (fp == NULL)
 		{
@@ -1107,7 +1215,6 @@ public:
 		fclose(fp);
 
 		list<string> result;
-		try
 		{
 			uint32 totalLogParsed =0;
 			uint32 totalLogSelected =0;
@@ -1119,11 +1226,9 @@ public:
 			result.push_back(query);
 			result.push_back(string("================================================================================"));
 
-			// prepare a request tree for file date checking
-			CQueryParser dateQp(_LogDefs);
-			CQueryParser::TParserResult parserResult = dateQp.parseQuery(query, false);
-			// build the time line for the request
-			TTimeLine timeLine = parserResult.QueryTree->evalDate();
+			std::vector<lgs_query::TimeSlice> timeLine(lgs_query::lgs_query_timeline(queryHandle, nullptr, 0));
+			if (!timeLine.empty())
+				lgs_query::lgs_query_timeline(queryHandle, timeLine.data(), timeLine.size());
 
 			if (timeLine.empty())
 			{
@@ -1131,24 +1236,23 @@ public:
 				return;
 			}
 
-			if (timeLine.size() == 1 && timeLine[0].StartDate == 0 && timeLine[0].EndDate == ~0)
+			if (timeLine.size() == 1 && timeLine[0].start == 0 && timeLine[0].end == ~0u)
 			{
 				_QueryStatus.write(TThreadStatus(qs_log, toString("No LogDate specified, request will be limited to the last 24 hours files")));
 				// no time range defined, force a 24 hours time line
-//				query = "LogDate > yesterday and ("+query+")";
 
 				result.push_back(string("WARNING : last 24 hours only : no time predicate found, result is automaticaly limited to last day"));
 				result.push_back(string("================================================================================"));
 
 				// set start date to yesterday
-				timeLine[0].StartDate = CTime::getSecondsSince1970()-60*60*24;
+				timeLine[0].start = CTime::getSecondsSince1970()-60*60*24;
 			}
 
 			_QueryStatus.write(TThreadStatus(qs_push_state, "Querying"));
 			/// dump the time line
 			for (uint i=0; i<timeLine.size(); ++i)
 			{
-				nlinfo("TimeLine item %2u : [%s - %s)", i, formatDate(timeLine[i].StartDate).c_str(), formatDate(timeLine[i].EndDate).c_str());
+				nlinfo("TimeLine item %2u : [%s - %s)", i, formatDate(timeLine[i].start).c_str(), formatDate(timeLine[i].end).c_str());
 			}
 
 			time_t now = CTime::getSecondsSince1970();
@@ -1209,14 +1313,14 @@ public:
 				const auto fileName = CFile::getFilenameWithoutExtension(files[i]);
 				for (const auto &range : timeLine)
 				{
-					const bool overlaps = date >= range.StartDate && previousDate <= range.EndDate;
+					const bool overlaps = date >= range.start && previousDate <= range.end;
 					nlinfo("File %s from (%s to %s] is %s in the range [%s - %s)",
 						fileName.c_str(),
 						formatDate(previousDate).c_str(),
 						formatDate(date).c_str(),
 						overlaps ? "accepted" : "REJECTED",
-						formatDate(range.StartDate).c_str(),
-						formatDate(range.EndDate).c_str());
+						formatDate(range.start).c_str(),
+						formatDate(range.end).c_str());
 					if (overlaps)
 					{
 						selectedFiles.push_back(i);
@@ -1232,14 +1336,15 @@ public:
 				_QueryStatus.write(TThreadStatus(qs_lql_state, toString("Reading log file %u/%u", counter + 1, totalFileSelected)));
 
 				CLogStorage ls;
-				if (!readArchive(files[selectedFiles[counter]], ls))
+				std::vector<uint8> wire;
+				if (!readArchive(files[selectedFiles[counter]], ls, &wire))
 					continue;
 
 				// check the timeline limits
 				if (!ls._DiskLogEntries.empty() 
 					&& 
-						(ls._DiskLogEntries.begin()->LogDate >  timeLine.rbegin()->EndDate
-						|| ls._DiskLogEntries.rbegin()->LogDate <  timeLine.begin()->StartDate)
+						(ls._DiskLogEntries.begin()->LogDate >  timeLine.rbegin()->end
+						|| ls._DiskLogEntries.rbegin()->LogDate <  timeLine.begin()->start)
 						)
 				{
 					// no log can match inside this file
@@ -1247,7 +1352,8 @@ public:
 				}
 
 				_QueryStatus.write(TThreadStatus(qs_lql_state, toString("Processing log file %u/%u", counter + 1, totalFileSelected)));
-				queryLogs(query, ls, result, totalLogParsed, totalLogSelected, totalLogOutput);
+				if (!queryLogsWire(query, {wire.data(), wire.size()}, ls, result, totalLogParsed, totalLogSelected, totalLogOutput))
+					goto endQuery;
 
 				// check the command channel for interrupt request
 				TThreadCommand qs;
@@ -1261,6 +1367,7 @@ public:
 			// process the log not saved (i.e the logs only in memory)
 			{
 				CLogStorage ls(_LogDefs);
+				CMemStream wire;
 				{
 					CAutoMutex<CMutex> lock(_LogMutex);
 					_QueryStatus.write(TThreadStatus(qs_lql_state, toString("Processing %u logs still in memory...", _LogInfosSize)));
@@ -1270,9 +1377,11 @@ public:
 					{
 						ls.storeLog(*first);
 					}
+					serializeLogInfos(_LogInfos.cbegin(), wire);
 				}
 
-				queryLogs(query, ls, result, totalLogParsed, totalLogSelected, totalLogOutput);
+				if (!queryLogsWire(query, {wire.buffer(), wire.length()}, ls, result, totalLogParsed, totalLogSelected, totalLogOutput))
+					goto endQuery;
 
 				// check the command channel for interrupt request
 				TThreadCommand qs;
@@ -1314,25 +1423,12 @@ public:
 			_QueryStatus.write(TThreadStatus(qs_lql_state, toString("Finished query %u", queryNumber)));
 
 		}
-		catch (const CQueryParser::EInvalidQuery &iq)
-		{
-			uint index= (uint)(iq.It - query.begin());
-			_QueryStatus.write(TThreadStatus(qs_log, toString("Error will parsing query near char %u : %s", index+1, iq.ErrorStr)));
-			_QueryStatus.write(TThreadStatus(qs_log, query));
-			CSString err;
-			for (uint i=0; i<index; ++i)
-				err << " ";
-			err << "^";
-			_QueryStatus.write(TThreadStatus(qs_log, err));
-
-		}
 
 endQuery:
 		_QueryStatus.write(TThreadStatus(qs_pop_state, "Querying"));
 		_QueryStatus.write(TThreadStatus(qs_pop_state, "WritingResult"));
 
 	}
-
 
 
 	/*************************************************************************/

@@ -225,7 +225,6 @@ if(RYZOM_BUILD_LOGGER_SERVICE)
     set(logger_cpp "${RYZOM_SOURCE_DIR}/ryzom/server/src/logger_service")
     add_rust_shard_service(logger_service
         server/logger_service/native/logger_service.cpp
-        "${logger_cpp}/log_query.cpp"
     )
 endif()
 
