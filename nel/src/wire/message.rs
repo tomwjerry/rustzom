@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Based on NeL's message.cpp, Copyright (C) 2010 Winch Gate Property Limited.
 
-use super::{BinaryReader, BinaryWriter, binary::string_len};
+use super::{BinaryReader, BinaryWriter, TextReader, binary::string_len};
 use std::io;
 
 const LONG_FORMAT: u8 = 1;
@@ -46,15 +46,13 @@ impl<'a> Message<'a> {
         };
         // The native top-level reader always reads a name, even if an older
         // sender left the long-format flag clear.
-        let (format, name) = if flags & STRING_MODE != 0 {
-            let len = read_text_length(&mut reader)?;
-            let name = reader.take(len)?;
-            if reader.read_u8()? != b' ' {
-                return Err(invalid("missing NeL text name separator"));
-            }
-            (StreamFormat::Text, name)
+        let (format, name, payload) = if flags & STRING_MODE != 0 {
+            let mut fields = TextReader::new(reader.remaining());
+            let name = fields.read_string()?;
+            (StreamFormat::Text, name, fields.remaining())
         } else {
-            (StreamFormat::Binary, reader.read_string()?)
+            let name = reader.read_string()?;
+            (StreamFormat::Binary, name, reader.remaining())
         };
         if name.is_empty() {
             return Err(invalid("empty NeL message name"));
@@ -64,7 +62,7 @@ impl<'a> Message<'a> {
             kind,
             format,
             name,
-            payload: reader.remaining(),
+            payload,
         })
     }
 
@@ -96,27 +94,6 @@ impl<'a> Message<'a> {
         writer.write_raw(self.payload);
         Ok(writer.into_vec())
     }
-}
-
-fn read_text_length(reader: &mut BinaryReader<'_>) -> io::Result<usize> {
-    // CMemStream takes a uint32 as at most ten decimal digits plus a space.
-    let end = reader
-        .remaining()
-        .iter()
-        .take(11)
-        .position(|&byte| byte == b' ')
-        .ok_or_else(|| invalid("invalid NeL text name length"))?;
-    let digits = reader.take(end)?;
-    reader.take(1)?;
-    if !digits.iter().all(u8::is_ascii_digit) {
-        return Err(invalid("invalid NeL text name length"));
-    }
-    let digits =
-        std::str::from_utf8(digits).map_err(|_| invalid("invalid NeL text name length"))?;
-    let len = digits
-        .parse::<u32>()
-        .map_err(|_| invalid("invalid NeL text name length"))?;
-    Ok(len as usize)
 }
 
 fn invalid(message: &'static str) -> io::Error {

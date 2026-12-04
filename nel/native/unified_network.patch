@@ -1,0 +1,183 @@
+diff --git a/unified_network.cpp b/unified_network.cpp
+index 3f37a5628..992423ca5 100644
+--- a/unified_network.cpp
++++ b/unified_network.cpp
+@@ -27,6 +27,7 @@
+ #include "nel/net/unified_network.h"
+ #include "nel/net/module_common.h"
+ #include "nel/net/naming_client.h"
++#include "network_bridge.h"
+ 
+ #ifdef NL_OS_UNIX
+ #include <sched.h>
+@@ -251,27 +252,45 @@ void	uncbDisconnection(TSockId from, void * /* arg */)
+ // Callback from identification services
+ //
+ 
+-void	uncbServiceIdentification(CMessage &msgin, TSockId from, CCallbackNetBase &netbase)
++static void serialServiceIdentification(CMessage &message, const string &name, TServiceId sid,
++                                         uint8 connectionIndex, bool external)
+ {
+-	string		inSName;
+-	TServiceId	inSid;
++	// External services receive an ID assigned by the peer.
++	const nel_bridge::PeerId peer{nel_bridge::bytes(name), external ? uint16(0) : sid.get(),
++		connectionIndex, external};
++	string payload;
++	if (!nel_bridge::nel_encode_peer_id(peer, message.stringMode(), &payload, nel_bridge::assign_text))
++		throw ESocket("Unable to encode service identification", false);
++	message.serialBuffer(reinterpret_cast<uint8 *>(&payload[0]), static_cast<uint32>(payload.size()));
++}
+ 
++void	uncbServiceIdentification(CMessage &msgin, TSockId from, CCallbackNetBase &netbase)
++{
+ 	if (from->appId () != AppIdDeadConnection)
+ 		AUTOCHECK_DISPLAY ("HNETL5: received a connect ident from an unknown connection 0x%" NL_I64 "X", from->appId ());
+ 
+-	// recover the service name and id
+-	msgin.serial(inSName);
+-	msgin.serial(inSid);
+-	uint8 pos;
+-	msgin.serial (pos);
+-	bool isExternal;
+-	msgin.serial (isExternal);
++	const sint32 offset = msgin.getPos();
++	const uint32 length = msgin.length();
++	nel_bridge::PeerId peer{};
++	if (offset < 0 || static_cast<uint32>(offset) > length ||
++		!nel_bridge::nel_decode_peer_id({msgin.buffer() + offset, length - offset}, msgin.stringMode(), &peer))
++	{
++		nlwarning("HNETL5: Invalid service identification from %s", from->asString().c_str());
++		netbase.disconnect(from);
++		return;
++	}
++	const string inSName = nel_bridge::string(peer.name);
++	TServiceId inSid(peer.serviceId);
++	const uint8 pos = peer.connectionIndex;
++	const bool isExternal = peer.external;
+ 
+ 	nlinfo ("HNETL5: + connect ident '%s' %s-%hu pos %hu ext %d", from->asString().c_str(), inSName.c_str(), inSid.get(), (uint16)pos, (uint8)isExternal);
+ 
+-	if (isExternal)
++	if (isExternal && pos != 0)
+ 	{
+-		nlassert(pos == 0);
++		nlwarning("HNETL5: Invalid connection index for external service %s", inSName.c_str());
++		netbase.disconnect(from);
++		return;
+ 	}
+ 
+ 	if (inSid.get() == 0)
+@@ -530,6 +549,14 @@ void	CAliveCheck::checkService(const CInetHost &address, uint connectionId, uint
+ //
+ //
+ 
++static vector<CInetAddress> registrationAddresses()
++{
++	const CIPv6Address &bindAddress = CSock::defaultBindAddress();
++	if (bindAddress.isAny())
++		return CInetAddress::localAddresses();
++	return {CInetAddress(bindAddress, 0)};
++}
++
+ bool	CUnifiedNetwork::init(const CInetHost *addr, CCallbackNetBase::TRecordingState rec,
+ 							  const string &shortName, uint16 port, TServiceId &sid)
+ {
+@@ -545,16 +572,7 @@ bool	CUnifiedNetwork::init(const CInetHost *addr, CCallbackNetBase::TRecordingSt
+ 	ThreadCreator = NLMISC::getThreadId();
+ 
+ 	// The addresses registered with the naming service, where other services connect to this one
+-	vector<CInetAddress> laddr;
+-	if (CSock::defaultBindAddress().isAny())
+-	{
+-		laddr = CInetAddress::localAddresses();
+-	}
+-	else
+-	{
+-		// The listen socket is bound to one address only (BindAddress), register just that one
+-		laddr.push_back(CInetAddress(CSock::defaultBindAddress(), 0));
+-	}
++	vector<CInetAddress> laddr = registrationAddresses();
+ 
+ 	_RecordingState = rec;
+ 	_Name = shortName;
+@@ -643,11 +661,12 @@ bool	CUnifiedNetwork::init(const CInetHost *addr, CCallbackNetBase::TRecordingSt
+ 				return false;
+ 			}
+ 		}
+-		else
++		else if (!CNamingClient::registerServiceWithSId(_Name, laddr, _SId))
+ 		{
+-			CNamingClient::registerServiceWithSId(_Name, laddr, _SId);
++			nlinfo ("HNETL5: Registration denied");
++			return false;
+ 		}
+ 
+ 		sid = _SId;
+ 
+ 		nlinfo ("HNETL5: Server '%s' added, registered and listen to port %hu", _Name.c_str (), _ServerPort);
+@@ -872,19 +891,7 @@ void CUnifiedNetwork::addService(const string &name, const CInetHost &addr, bool
+ 	{
+ 		// send identification to the service
+ 		CMessage msg("UN_SIDENT");
+-		msg.serial(_Name);
+-		TServiceId ssid = _SId;
+-		if (uc->IsExternal)
+-		{
+-			// in the case that the service is external, we can't send our sid because the external service can
+-			// have other connection with the same sid (for example, LS can have 2 WS with same sid => sid = 0 and leave
+-			// the other side to find a good number
+-			ssid.set(0);
+-		}
+-		msg.serial(ssid); // serializes a 16 bits service id
+-		uint8 pos = 0;
+-		msg.serial(pos); // send the position in the connection table
+-		msg.serial(uc->IsExternal);
++		serialServiceIdentification(msg, _Name, _SId, 0, uc->IsExternal);
+ 		cbc->send(msg);
+ 	}
+ 
+@@ -964,9 +971,7 @@ void	CUnifiedNetwork::update(TTime timeout)
+ 	TTime remainingTime = timeout;
+ 
+ 	// check if we need to retry to connect to the client
+-	enableRetry = (t0-_LastRetry > 5000);
+-	if (enableRetry)
+-		_LastRetry = t0;
++	enableRetry = nel_bridge::nel_retry_due(t0, &_LastRetry);
+ 
+ 	H_AFTER(UNMisc1);
+ 
+@@ -983,7 +988,7 @@ void	CUnifiedNetwork::update(TTime timeout)
+ 			H_AUTO(L5NSReconnect);
+ 			try
+ 			{
+-				vector<CInetAddress> laddr = CInetAddress::localAddresses();
++				vector<CInetAddress> laddr = registrationAddresses();
+ 				CNamingClient::connect (_NamingServiceAddr, _RecordingState, laddr);
+ 				// re-register the service
+ 				for (uint i = 0; i < laddr.size(); i++)
+@@ -1181,21 +1186,8 @@ void CUnifiedNetwork::autoReconnect( CUnifiedConnection &uc, uint connectionInde
+ 		if (uc.SendId)
+ 		{
+ 			// send identification to the service
+-			CMessage	msg("UN_SIDENT");
+-			msg.serial(_Name);
+-
+-			TServiceId		ssid = _SId;
+-			if (uc.IsExternal)
+-			{
+-				// in the case that the service is external, we can't send our sid because the external service can
+-				// have other connection with the same sid (for example, LS can have 2 WS with same sid => sid = 0 and leave
+-				// the other side to find a good number
+-				ssid.set(0);
+-			}
+-			msg.serial(ssid);	// serializes a 16 bits service id
+-			uint8 pos = uint8(connectionIndex);
+-			msg.serial(pos);	// send the position in the connection table
+-			msg.serial (uc.IsExternal);
++			CMessage msg("UN_SIDENT");
++			serialServiceIdentification(msg, _Name, _SId, uint8(connectionIndex), uc.IsExternal);
+ 			uc.Connections[connectionIndex].CbNetBase->send (msg, uc.Connections[connectionIndex].HostId);
+ 		}
+ 

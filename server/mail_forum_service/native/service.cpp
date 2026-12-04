@@ -62,75 +62,31 @@ namespace
 		mfs::mfs_close_session(bytes(WebRootDirectory.get()), shard, bytes(user), logMfsWarning);
 	}
 
-	void removeMailbox(uint32 shard, const std::string &name)
-	{
-		mfs::mfs_remove_home(bytes(WebRootDirectory.get()), shard, bytes(name), logMfsWarning);
-	}
-
 	void renameMailbox(uint32 shard, const std::string &from, const std::string &to)
 	{
 		mfs::mfs_rename_home(bytes(WebRootDirectory.get()), shard, bytes(from), bytes(to), logMfsWarning);
 	}
 
-	template <typename Action>
-	void decodeMailboxRequest(const char *operation, Action action)
+	void onMailboxMessage(CMessage &message, const std::string &, TServiceId)
 	{
-		try
+		const auto position = message.getPos();
+		const auto length = message.length();
+		if (position < 0 || static_cast<uint32>(position) > length)
 		{
-			action();
+			nlwarning("MFS: invalid mailbox message position");
+			return;
 		}
-		catch (const Exception &error)
-		{
-			nlwarning("MFS: failed to decode %s: %s", operation, error.what());
-		}
-	}
-
-	void onOpenSession(CMessage &message, const std::string &, TServiceId)
-	{
-		decodeMailboxRequest("OPEN_SESSION", [&] {
-			uint32 shard;
-			std::string name, cookie;
-			message.serial(shard, name, cookie);
-			openMailbox(shard, name, cookie);
-		});
-	}
-
-	void onCloseSession(CMessage &message, const std::string &, TServiceId)
-	{
-		decodeMailboxRequest("CLOSE_SESSION", [&] {
-			uint32 shard;
-			std::string name;
-			message.serial(shard, name);
-			closeMailbox(shard, name);
-		});
-	}
-
-	void onRemoveMailbox(CMessage &message, const std::string &, TServiceId)
-	{
-		decodeMailboxRequest("mailbox removal", [&] {
-			uint32 shard;
-			std::string name;
-			message.serial(shard, name);
-			removeMailbox(shard, name);
-		});
-	}
-
-	void onChangeName(CMessage &message, const std::string &, TServiceId)
-	{
-		decodeMailboxRequest("CHANGE_UNAME", [&] {
-			uint32 shard;
-			std::string from, to;
-			message.serial(shard, from, to);
-			renameMailbox(shard, from, to);
-		});
+		const nel_bridge::Bytes payload{message.buffer() + position, length - position};
+		mfs::mfs_handle_mailbox(bytes(WebRootDirectory.get()), bytes(message.getName()), payload,
+			message.stringMode(), sendMailNotice, logMfsWarning);
 	}
 
 	TUnifiedCallbackItem callbacks[] = {
-		{"OPEN_SESSION", onOpenSession},
-		{"CLOSE_SESSION", onCloseSession},
-		{"REMOVE_USER", onRemoveMailbox},
-		{"REMOVE_GUILD", onRemoveMailbox},
-		{"CHANGE_UNAME", onChangeName},
+		{"OPEN_SESSION", onMailboxMessage},
+		{"CLOSE_SESSION", onMailboxMessage},
+		{"REMOVE_USER", onMailboxMessage},
+		{"REMOVE_GUILD", onMailboxMessage},
+		{"CHANGE_UNAME", onMailboxMessage},
 	};
 }
 

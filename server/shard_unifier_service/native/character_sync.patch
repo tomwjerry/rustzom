@@ -1,0 +1,220 @@
+diff --git a/character_sync.cpp b/character_sync.cpp
+index 87be57429..7c3af86f4 100644
+--- a/character_sync.cpp
++++ b/character_sync.cpp
+@@ -79,18 +79,7 @@ namespace CHARSYNC
+ 
+ 		typedef uint32			TCharId;
+ 
+-		/// utility struct to store info abount client eid begin filled
+-		struct TRunningEidInit
+-		{
+-			IModuleProxy				*Module;
+-			// the next eid info to send
+-			CNameManager::TCharSlot		NextEidToSend;
+-		};
+-
+-		typedef list<TRunningEidInit>	TRunningEidInits;
+-		/// The list of running eid init
+-		TRunningEidInits	_RunningEidInits;
+-	
++
+ 	public:
+ 
+ 		CCharacterSync() 
+@@ -136,11 +125,8 @@ namespace CHARSYNC
+ 
+ 		void onModuleDown(IModuleProxy *proxy)
+ 		{
+-			if (_UnifierClients.find(proxy) != _UnifierClients.end())
+-			{
+-				// remove it of the name unifier client list
+-				_UnifierClients.erase(proxy);
+-			}
++			_NameManager.cancelSnapshot(proxy->getModuleProxyId());
++			_UnifierClients.erase(proxy);
+ 		}
+ 
+ 		const std::string &getShardName(uint32 homeSessionId)
+@@ -159,43 +145,17 @@ namespace CHARSYNC
+ 			// update running EId update
+ 			processRunningEidInits();
+ 
+-			// update the name manager
+-			if (!_NameManager._ReleasedNames.empty() || !_NameManager._ChangedNames.empty())
++			vector<uint32> releasedNames;
++			vector<TNameEntry> changedNames;
++			_NameManager.takeNameChanges(releasedNames, changedNames);
++			if (releasedNames.empty() && changedNames.empty())
++				return;
++
++			const vector<TModuleProxyPtr> clients(_UnifierClients.begin(), _UnifierClients.end());
++			for (const auto &client : clients)
+ 			{
+-				// build the vector to send
+-				vector<TCharId>		releasedNames(_NameManager._ReleasedNames.begin(), _NameManager._ReleasedNames.end());
+-				vector<TNameEntry>	changedNames;
+-				
+-				set<TCharId>::iterator first(_NameManager._ChangedNames.begin()), last(_NameManager._ChangedNames.end());
+-				for (;first != last; ++first)
+-				{
+-					TCharId charId = *first;
+-					CNameManager::TCharSlot cs(charId);
+-					changedNames.push_back(TNameEntry());
+-					TNameEntry &ne = changedNames.back();
+-					
+-					const CNameManager::TFullName *pname = _NameManager._Names.getA(cs);
+-					if (pname != NULL)
+-					{
+-						ucstring name;
+-						name.fromUtf8(CShardNames::getInstance().makeFullName(pname->Name, pname->HomeSessionId));
+-						ne.setName(name);
+-						ne.setUserId(cs.UserId);
+-						ne.setCharIndex(cs.CharIndex);
+-						
+-						// retrieve the account name
+-						ne.setUserName(_NameManager._AccountNames[cs.UserId]);
+-						
+-						ne.setShardId(pname->HomeSessionId.asInt());
+-					}
+-				}
+-				
+-				// now, broadcast the data to all the clients
+-				CNameUnifierClientProxy::broadcast_updateEIdTranslator(_UnifierClients.begin(), _UnifierClients.end(), this, releasedNames, changedNames);
+-				
+-				// cleanup the containers
+-				_NameManager._ReleasedNames.clear();
+-				_NameManager._ChangedNames.clear();
++				if (_UnifierClients.find(client) != _UnifierClients.end())
++					CNameUnifierClientProxy(client).updateEIdTranslator(this, releasedNames, changedNames);
+ 			}
+ 		}
+ 
+@@ -428,116 +388,26 @@ namespace CHARSYNC
+ 
+ 		void processRunningEidInits()
+ 		{
+-			if (_RunningEidInits.empty())
++			if (!_NameManager.hasPendingSnapshots())
+ 				return;
+ 
+-			TRunningEidInits::iterator firstRun(_RunningEidInits.begin()), lastRun(_RunningEidInits.end());
+-			for (; firstRun != lastRun; ++firstRun)
++			// Keep the proxies alive across callbacks made while sending pages.
++			const vector<TModuleProxyPtr> clients(_UnifierClients.begin(), _UnifierClients.end());
++			for (const auto &client : clients)
+ 			{
+-				TRunningEidInit &rei = *firstRun;
+-
+-				bool firstPacket = false;
+-				bool lastPacket = false;
+-
+-				// check for first packed
+-				if (rei.NextEidToSend == CNameManager::TCharSlot(0,0))
+-				{
+-					firstPacket = true;
+-				}
+-				
+-				// send 200 eid each frames
+-				vector<TNameEntry>	nameEntries;
+-
+-//				CNameManager::TNamesIndex::TAToBMap::const_iterator first(_NameManager._Names.getAToBMap().begin()), last(_NameManager._Names.getAToBMap().end());
+-				CNameManager::TNamesIndex::TBToAMap::const_iterator first(_NameManager._Names.getBToAMap().lower_bound(rei.NextEidToSend)), last(_NameManager._Names.getBToAMap().end());
+-				for (uint i=0; first != last && i<200; ++first, ++i)
+-				{
+-					nameEntries.push_back(TNameEntry());
+-					TNameEntry &ne = nameEntries.back();
+-					
+-					ne.setName(CShardNames::getInstance().makeFullName(first->second.Name, first->second.HomeSessionId));
+-					ne.setUserId(first->first.UserId);
+-					ne.setCharIndex(first->first.CharIndex);
+-					
+-					// retrieve the account name
+-					ne.setUserName(_NameManager._AccountNames[first->first.UserId]);
+-					
+-					ne.setShardId(first->second.HomeSessionId.asInt());
+-				}
+-
+-				// check for last packet
+-				if (first == _NameManager._Names.getBToAMap().end())
+-				{
+-					lastPacket = true;
+-					rei.NextEidToSend = CNameManager::TCharSlot();
+-				}
+-				else
+-				{
+-					// update the running task
+-					rei.NextEidToSend = first->first;
+-				}
+-				
+-				// send it
+-				CNameUnifierClientProxy nuc(rei.Module);
+-				nuc.initEIdTranslator(this, firstPacket, lastPacket, nameEntries);
+-			}
+-
+-			// cleanup loop
+-			{
+-				TRunningEidInits::iterator firstRun(_RunningEidInits.begin()), lastRun(_RunningEidInits.end());
+-				for (; firstRun != lastRun; ++firstRun)
+-				{
+-					TRunningEidInit &rei = *firstRun;
+-					if (rei.NextEidToSend == CNameManager::TCharSlot())
+-					{
+-						_RunningEidInits.erase(firstRun);
+-						break;
+-					}
+-				}
++				bool firstPacket = false, lastPacket = false;
++				vector<TNameEntry> entries;
++				if (_NameManager.nextSnapshotPage(client->getModuleProxyId(), firstPacket, lastPacket, entries))
++					CNameUnifierClientProxy(client).initEIdTranslator(this, firstPacket, lastPacket, entries);
+ 			}
+ 		}
+ 
+-		// EGS register it's name unifier in order to receive
+-		// an updated eid to name translation table
+-		virtual void registerNameUnifierClient(NLNET::IModuleProxy *sender)
++		void registerNameUnifierClient(IModuleProxy *sender) override
+ 		{
+ 			_UnifierClients.insert(sender);
+-
+-			// add an eid init runner
+-			// we must do it with the eid init runner in order to
+-			// not stall EGS when it receive a full init (more than 100K character)
+-			// We only send 200 entity at a time, leaving EGS the time to digest 
+-			// them.
+-			TRunningEidInit	rei;
+-			rei.Module = sender;
+-			rei.NextEidToSend = CNameManager::TCharSlot(0,0);
+-			_RunningEidInits.push_back(rei);
+-
+-//			// build the initial name table
+-//			vector<TNameEntry>	nameEntries;
+-//
+-//			CNameManager::TNamesIndex::TAToBMap::const_iterator first(_NameManager._Names.getAToBMap().begin()), last(_NameManager._Names.getAToBMap().end());
+-//			for (; first != last; ++first)
+-//			{
+-//				nameEntries.push_back(TNameEntry());
+-//				TNameEntry &ne = nameEntries.back();
+-//
+-//				ne.setName(CShardNames::getInstance().makeFullName(first->first.Name, first->first.HomeSessionId));
+-//				ne.setUserId(first->second.UserId);
+-//				ne.setCharIndex(first->second.CharIndex);
+-//
+-//				// retrieve the account name
+-//				ne.setUserName(_NameManager._AccountNames[first->second.UserId]);
+-//
+-//				ne.setShardId(first->first.HomeSessionId.asInt());
+-//			}
+-//
+-//			// send it
+-//			CNameUnifierClientProxy nuc(sender);
+-//			nuc.initEIdTranslator(this, nameEntries);
+-
++			_NameManager.startSnapshot(sender->getModuleProxyId());
+ 		}
+-		
++
+ 		// EGS ask to validate a character name
+ 		// If the NU validate the name, it temporary
+ 		// lock it to the associated player.

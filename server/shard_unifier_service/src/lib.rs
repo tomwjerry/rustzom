@@ -2,9 +2,13 @@
 
 mod access;
 mod chat;
+mod entity_locator;
+mod entity_locator_ffi;
 mod mysql;
 mod names;
 mod names_ffi;
+mod ring_session;
+mod ring_session_ffi;
 
 use access::{Mainland, PermissionRow};
 use chat::ChatRoutes;

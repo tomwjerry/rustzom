@@ -6,12 +6,14 @@
 #include "bytes.h"
 #include "database_mapping.h"
 #include "game_share/backup_service_interface.h"
+#include "game_share/shard_names.h"
 #include "nel/misc/file.h"
 #include "nel/misc/i_xml.h"
 #include "nel/misc/path.h"
 #include "nel/net/service.h"
 #include "server_share/mail_forum_validator.h"
 #include "server_share/mysql_wrapper.h"
+#include "shard_unifier_bridge.h"
 
 #include <fstream>
 #include <sstream>
@@ -24,16 +26,37 @@ using nel_bridge::TextSink;
 using nel_bridge::assign_text;
 using nel_bridge::bytes;
 
-enum class Assignment : uint32 { Rejected, Unchanged, Changed, Displaced };
+enum class Assignment : uint32 { Rejected, Unchanged, Changed };
 enum class GuildRegistration : uint32 { Unchanged, Assigned, Renamed, Rejected };
+
+using NameSink = void (*)(void *, uint32, uint32, Bytes, Bytes);
+using ReleaseSink = void (*)(void *, uint32);
+
+struct NameCounts
+{
+    size_t characters;
+    size_t accounts;
+    size_t guilds;
+    size_t reserved;
+    size_t forbidden;
+};
 
 extern "C"
 {
 RustNameRegistry *su_names_new();
 void su_names_free(RustNameRegistry *);
+void su_names_load_account(RustNameRegistry *, uint32, Bytes);
 bool su_names_load(RustNameRegistry *, Bytes, uint32, uint32);
+bool su_names_load_legacy(RustNameRegistry *, Bytes, uint32, uint32);
+bool su_names_character(const RustNameRegistry *, uint32, void *, NameSink);
+void su_names_visit_characters(const RustNameRegistry *, bool, void *, NameSink);
+void su_names_start_snapshot(RustNameRegistry *, uint32);
+void su_names_cancel_snapshot(RustNameRegistry *, uint32);
+bool su_names_has_snapshots(const RustNameRegistry *);
+bool su_names_snapshot_page(RustNameRegistry *, uint32, bool *, bool *, void *, NameSink);
+void su_names_take_changes(RustNameRegistry *, void *, ReleaseSink, NameSink);
 uint32 su_names_check(RustNameRegistry *, Bytes, uint32, uint8, uint32, bool);
-Assignment su_names_assign(RustNameRegistry *, Bytes, uint32, uint32, bool, uint32 *);
+Assignment su_names_assign(RustNameRegistry *, Bytes, uint32, uint32, bool);
 bool su_names_release(RustNameRegistry *, uint32);
 uint32 su_names_lookup(const RustNameRegistry *, Bytes, bool, uint32);
 void su_names_default(const RustNameRegistry *, uint32, uint32, void *, TextSink);
@@ -45,7 +68,7 @@ void su_names_guild(const RustNameRegistry *, uint32, void *, TextSink);
 bool su_names_release_guild(RustNameRegistry *, uint32, uint32);
 size_t su_names_release_shard(RustNameRegistry *, uint32);
 void su_names_guild_file(const RustNameRegistry *, void *, TextSink);
-void su_names_counts(const RustNameRegistry *, size_t *, size_t *, size_t *);
+void su_names_counts(const RustNameRegistry *, NameCounts *);
 }
 
 namespace
@@ -57,6 +80,30 @@ static_assert(TCharacterNameResult::cnr_ok == 0 &&
 std::string writeFilePath(const char *file)
 {
     return CPath::standardizePath(IService::getInstance()->WriteFilesDirectory.toString()) + file;
+}
+
+struct StoredName
+{
+    uint32 id = 0;
+    uint32 home = 0;
+    std::string name;
+};
+
+void copyStoredName(void *out, uint32 id, uint32 home, Bytes name, Bytes) noexcept
+{
+    *static_cast<StoredName *>(out) = {id, home, nel_bridge::string(name)};
+}
+
+void appendClientName(void *out, uint32 id, uint32 home, Bytes name, Bytes account) noexcept
+{
+    auto &entry = static_cast<std::vector<CHARSYNC::TNameEntry> *>(out)->emplace_back();
+    ucstring fullName;
+    fullName.fromUtf8(CShardNames::getInstance().makeFullName(nel_bridge::string(name), TSessionId(home)));
+    entry.setName(fullName);
+    entry.setUserId(id >> 4);
+    entry.setCharIndex(static_cast<uint8>(id & 0xf));
+    entry.setUserName(nel_bridge::string(account));
+    entry.setShardId(home);
 }
 }
 
@@ -86,56 +133,79 @@ bool CNameManager::assignName(uint32 charId, const ucstring &ucName, uint32 home
 {
     const std::string original = ucName.toUtf8();
     const std::string name = toLower(original);
-    uint32 displaced = 0;
-    const auto result = su_names_assign(_Registry, bytes(force ? name : original), charId, home, force, &displaced);
+    StoredName previous;
+    const bool hadName = su_names_character(_Registry, charId, &previous, copyStoredName);
+    const auto result = su_names_assign(_Registry, bytes(force ? name : original), charId, home, force);
     if (result == Assignment::Rejected)
         return false;
     if (result == Assignment::Unchanged)
         return true;
 
-    if (result == Assignment::Displaced)
-    {
-        _Names.Slots.erase(TCharSlot(displaced));
-        _ChangedNames.erase(displaced);
-        _ReleasedNames.insert(displaced);
-    }
-
-    const TCharSlot slot(charId);
-    if (const auto *previous = _Names.getA(slot))
+    if (hadName)
     {
         // Mail follows a rename within the same home. Moving home leaves the
         // files in the original home directory.
-        if (previous->HomeSessionId.asInt() == home && previous->Name != name)
+        if (previous.home == home && previous.name != name)
         {
-            if (CMailForumValidator::changeUserName(home, previous->Name, name))
+            if (CMailForumValidator::changeUserName(home, previous.name, name))
                 nlinfo("NAMEMGR: char %u renamed from '%s' to '%s' in home %u, its mail and forum files go with it",
-                    charId, previous->Name.c_str(), name.c_str(), home);
+                    charId, previous.name.c_str(), name.c_str(), home);
             else
                 nlwarning("NAMEMGR: char %u renamed from '%s' to '%s' in home %u, but no mail forum service got the rename",
-                    charId, previous->Name.c_str(), name.c_str(), home);
+                    charId, previous.name.c_str(), name.c_str(), home);
         }
-        else if (previous->HomeSessionId.asInt() != home)
+        else if (previous.home != home)
         {
             nlinfo("NAMEMGR: char %u moved from home %u to %u, its mail and forum files stay in the old home",
-                charId, previous->HomeSessionId.asInt(), home);
+                charId, previous.home, home);
         }
     }
 
-    _Names.Slots.insert_or_assign(slot, TFullName{name, TSessionId(home)});
-    _ReleasedNames.erase(charId);
-    _ChangedNames.insert(charId);
+    su::renameOnlineCharacter(charId, name, home);
     nlinfo("NAMEMGR: assigned name '%s' to char %u", name.c_str(), charId);
     return true;
 }
 
 void CNameManager::liberateName(uint32 charId)
 {
-    if (su_names_release(_Registry, charId))
+    su_names_release(_Registry, charId);
+}
+
+void CNameManager::startSnapshot(uint32 client)
+{
+    su_names_start_snapshot(_Registry, client);
+}
+
+void CNameManager::cancelSnapshot(uint32 client)
+{
+    su_names_cancel_snapshot(_Registry, client);
+}
+
+bool CNameManager::hasPendingSnapshots() const
+{
+    return su_names_has_snapshots(_Registry);
+}
+
+bool CNameManager::nextSnapshotPage(uint32 client, bool &first, bool &last, std::vector<CHARSYNC::TNameEntry> &entries)
+{
+    return su_names_snapshot_page(_Registry, client, &first, &last, &entries, appendClientName);
+}
+
+void CNameManager::takeNameChanges(std::vector<uint32> &released, std::vector<CHARSYNC::TNameEntry> &changed)
+{
+    struct Outputs
     {
-        _Names.Slots.erase(TCharSlot(charId));
-        _ChangedNames.erase(charId);
-        _ReleasedNames.insert(charId);
-    }
+        std::vector<uint32> &released;
+        std::vector<CHARSYNC::TNameEntry> &changed;
+    };
+    Outputs outputs{released, changed};
+    const auto onRelease = [](void *out, uint32 id) noexcept {
+        static_cast<Outputs *>(out)->released.push_back(id);
+    };
+    const auto onChange = [](void *out, uint32 id, uint32 home, Bytes name, Bytes account) noexcept {
+        appendClientName(&static_cast<Outputs *>(out)->changed, id, home, name, account);
+    };
+    su_names_take_changes(_Registry, &outputs, onRelease, onChange);
 }
 
 uint32 CNameManager::findCharId(const std::string &name, uint32 home)
@@ -161,8 +231,9 @@ ucstring CNameManager::renameCharacter(uint32 charId, uint32 home)
     if (name.empty())
     {
         nlwarning("NAMEMGR: no default name available for char %u in home %u", charId, home);
-        if (const auto *previous = _Names.getA(TCharSlot(charId)))
-            return previous->Name;
+        StoredName previous;
+        if (su_names_character(_Registry, charId, &previous, copyStoredName))
+            return previous.name;
         return name;
     }
     nlverify(assignName(charId, name, home, true));
@@ -249,16 +320,17 @@ void CNameManager::loadAllNames()
     if (!loadReservedNames("dev_gm_names.xml"))
         nlwarning("NAMEMGR::load: Failed to load reserved dev and gm name file");
 
-    nlinfo("NameManager : checking %u loaded names...", static_cast<uint>(_Names.Slots.size()));
-    for (auto it = _Names.Slots.cbegin(); it != _Names.Slots.cend();)
+    NameCounts counts{};
+    su_names_counts(_Registry, &counts);
+    nlinfo("NameManager : checking %u loaded names...", static_cast<uint>(counts.characters));
+    std::vector<StoredName> invalid;
+    const auto append = [](void *out, uint32 id, uint32 home, Bytes name, Bytes) noexcept {
+        static_cast<std::vector<StoredName> *>(out)->push_back({id, home, nel_bridge::string(name)});
+    };
+    su_names_visit_characters(_Registry, true, &invalid, append);
+    for (const auto &[charId, home, previous] : invalid)
     {
-        const auto &[slot, fullName] = *it++;
-        const uint32 charId = slot.getCharId();
-        const uint32 home = fullName.HomeSessionId.asInt();
-        if (su_names_check(_Registry, bytes(fullName.Name), slot.UserId, slot.CharIndex, home, false) == TCharacterNameResult::cnr_ok)
-            continue;
-
-        nlinfo("NameManager : renaming invalid character name '%s' for char %u", fullName.Name.c_str(), charId);
+        nlinfo("NameManager : renaming invalid character name '%s' for char %u", previous.c_str(), charId);
         const auto name = renameCharacter(charId, home);
         if (_Database && !name.empty())
         {
@@ -283,7 +355,7 @@ bool CNameManager::loadAccountNamesFromDatabase()
         std::string name;
         result->getField(0, id);
         result->getField(1, name);
-        _AccountNames[id] = name;
+        su_names_load_account(_Registry, id, bytes(name));
     }
     return true;
 }
@@ -300,9 +372,7 @@ bool CNameManager::loadCharacterNamesFromDatabase()
         result->getField(0, id);
         result->getField(1, name);
         result->getField(2, home);
-        if (su_names_load(_Registry, bytes(name), id, home))
-            _Names.Slots.emplace(TCharSlot(id), TFullName{name, TSessionId(home)});
-        else
+        if (!su_names_load(_Registry, bytes(name), id, home))
             nlwarning("NAMEMGR: duplicate character name row for char %u, name '%s' in home %u", id, name.c_str(), home);
     }
     return true;
@@ -319,7 +389,7 @@ bool CNameManager::loadAccountNamesFromTxt()
         uint32 id = 0;
         std::string name, extra;
         if (row >> name >> id && id && !(row >> extra))
-            _AccountNames[id] = name;
+            su_names_load_account(_Registry, id, bytes(name));
         else if (!line.empty())
             nlwarning("NAMEMGR: invalid account name row '%s'", line.c_str());
     }
@@ -344,13 +414,9 @@ bool CNameManager::loadCharacterNamesFromTxt()
             nlwarning("NAMEMGR: invalid character name row '%s'", line.c_str());
             continue;
         }
-        const TCharSlot charSlot(user, static_cast<uint8>(slot));
-        uint32 displaced = 0;
-        const auto result = su_names_assign(_Registry, bytes(name), charSlot.getCharId(), home, false, &displaced);
-        if (result == Assignment::Rejected)
-            nlwarning("NAMEMGR: invalid character name '%s' for char %u", name.c_str(), charSlot.getCharId());
-        else if (result == Assignment::Changed)
-            _Names.Slots.insert_or_assign(charSlot, TFullName{name, TSessionId(home)});
+        const uint32 id = (user << 4) | slot;
+        if (!su_names_load_legacy(_Registry, bytes(name), id, home))
+            nlwarning("NAMEMGR: invalid character name '%s' for char %u", name.c_str(), id);
     }
     return !input.bad();
 }
@@ -423,26 +489,27 @@ bool CNameManager::loadReservedNames(const char *fileName)
 
 NLMISC_CLASS_COMMAND_IMPL(CNameManager, dump)
 {
+    NameCounts counts{};
+    su_names_counts(_Registry, &counts);
     if (args.size() == 1 && args[0] == "all")
     {
-        log.displayNL("Dumping %u character names :", static_cast<uint>(_Names.Slots.size()));
-        for (const auto &[slot, name] : _Names.Slots)
-            log.displayNL("  User %u, Slot %u (char_id %u) : Name '%s' on session %u",
-                slot.UserId, static_cast<uint>(slot.CharIndex), slot.getCharId(),
-                name.Name.c_str(), name.HomeSessionId.asInt());
+        log.displayNL("Dumping %u character names :", static_cast<uint>(counts.characters));
+        const auto display = [](void *out, uint32 id, uint32 home, Bytes name, Bytes) noexcept {
+            static_cast<CLog *>(out)->displayNL("  User %u, Slot %u (char_id %u) : Name '%s' on session %u",
+                id >> 4, id & 0xf, id, nel_bridge::string(name).c_str(), home);
+        };
+        su_names_visit_characters(_Registry, false, &log, display);
         return true;
     }
     if (!args.empty())
         return false;
 
-    size_t guilds = 0, reserved = 0, forbidden = 0;
-    su_names_counts(_Registry, &guilds, &reserved, &forbidden);
     log.displayNL("Dumping NameManager internal state :");
-    log.displayNL(" - %u character names", static_cast<uint>(_Names.Slots.size()));
-    log.displayNL(" - %u account names", static_cast<uint>(_AccountNames.size()));
-    log.displayNL(" - %u guild names", static_cast<uint>(guilds));
-    log.displayNL(" - %u reserved names", static_cast<uint>(reserved));
-    log.displayNL(" - %u forbidden names", static_cast<uint>(forbidden));
+    log.displayNL(" - %u character names", static_cast<uint>(counts.characters));
+    log.displayNL(" - %u account names", static_cast<uint>(counts.accounts));
+    log.displayNL(" - %u guild names", static_cast<uint>(counts.guilds));
+    log.displayNL(" - %u reserved names", static_cast<uint>(counts.reserved));
+    log.displayNL(" - %u forbidden names", static_cast<uint>(counts.forbidden));
     log.displayNL("End of dump");
     return true;
 }

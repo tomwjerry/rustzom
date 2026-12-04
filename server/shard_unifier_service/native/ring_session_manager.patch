@@ -1,0 +1,768 @@
+diff --git a/ring_session_manager.cpp b/ring_session_manager.cpp
+index 608394af2..48bad8f25 100644
+--- a/ring_session_manager.cpp
++++ b/ring_session_manager.cpp
+@@ -39,6 +39,10 @@
+ #include "database_mapping.h"
+ #include "nel_database_mapping.h"
+ #include "character_sync.h"
++#include "ring_session_bridge.h"
++#include "nel/net/module_manager.h"
++
++#include <memory>
+ 
+ #include <random>
+ 
+@@ -93,24 +97,15 @@ namespace RSMGR
+ 	// the ratings the client sends (r2_ui_scenario_scores.lua), in tinyint columns of player_rating
+ 	static const uint32 s_MaxRating = 100;
+ 
+-	// seconds a session server has to answer the creation of a session
+-	static const uint32 s_PendingCreationTimeout = 60;
+-
+-	/// A language of a session is a code such as "en" or "other_lang": ASCII letters, digits, '_' and '-', at most
+-	/// s_LangChars of them. None is a language too (the ring web pages send none).
+ 	static bool isValidSessionLang(const std::string &lang)
+ 	{
+-		if (lang.size() > s_LangChars)
+-			return false;
+-		for (std::string::size_type i = 0; i < lang.size(); ++i)
+-		{
+-			const char c = lang[i];
+-			if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+-				return false;
+-		}
+-		return true;
++		return su::su_rsm_valid_language(nel_bridge::bytes(lang));
+ 	}
+ 
++	static_assert(TSessionState::ss_planned == 1 && TSessionState::ss_open == 2 &&
++		TSessionState::ss_locked == 3 && TSessionState::ss_closed == 4);
++	static_assert(TSessionType::st_edit == 0 && TSessionType::st_anim == 1);
++
+ 	class CRingSessionManager :
+ 		public CEmptyModuleServiceBehav<CEmptyModuleCommBehav<CEmptySocketBehav<CModuleBase> > >,
+ 		public CRingSessionManagerSkel,
+@@ -167,28 +162,8 @@ namespace RSMGR
+ 		/// List of known welcome service module for each shard
+ 		TWelcomeServices		_WelcomeServices;
+ 
+-		typedef set<TSessionId>		TSessionSet;
+-		/// List of open session temporary lock until a session server claim to host them
+-		/// or the owner close the session.
+-		TSessionSet				_TemporaryLockedSession;
+-
+-
+-		struct TPendingSessionCreateInfo
+-		{
+-			/// The character that created the session
+-			uint32		CharId;
+-			/// the session id
+-			TSessionId	SessionId;
+-			/// the web connection that wait the response
+-			TSockId		From;
+-			/// the session server asked to create the session
+-			IModuleProxy	*Server;
+-			/// when it was asked (seconds since 1970): a creation that gets no answer is dropped, see dropStaleCreations
+-			uint32 CreationDate;
+-		};
+-		typedef list<TPendingSessionCreateInfo>	TPendingSessions;
+-		/// The list of session pending create result from DSS
+-		TPendingSessions	_PendingSessions;
++		std::unique_ptr<su::RingSessions, decltype(&su::su_rsm_free)> _Sessions{
++			su::su_rsm_new(), su::su_rsm_free};
+ 
+ 
+ 		/// This struct hold data that temporary stuck a character with a ring
+@@ -361,7 +336,8 @@ namespace RSMGR
+ 
+ 			// cleanup the session state : for each open and locked session, set it to locked and remember it as previously open
+ 			string query("SELECT session_id FROM sessions WHERE state = 'ss_open' OR state = 'ss_locked'");
+-			nlverify(_RingDb.query(query));
++			if (!_RingDb.query(query))
++				return false;
+ 
+ 			list<TSessionId> sessionIds;
+ 			{
+@@ -384,11 +360,8 @@ namespace RSMGR
+ 
+ 				// load the session
+ 				CSessionPtr session = CSession::load(_RingDb, sessionId.asInt(), __FILE__, __LINE__);
+-				nlassert(session != NULL);
+-
+-				_TemporaryLockedSession.insert(sessionId);
+-				session->setState(TSessionState::ss_locked);
+-				session->update(_RingDb);
++				if (session == NULL || !lockForRecovery(session))
++					return false;
+ 			}
+ 
+ 			uint16 port;
+@@ -425,7 +398,7 @@ namespace RSMGR
+ 			H_AUTO(CRingSessionManager_onModuleUpdate);
+ 
+ 			// try to connect to the character sync speaker
+-			if (_CharSync == NULL)
++			if (_CharSync == NULL && ICharacterSync::isInitialized())
+ 			{
+ 				_CharSync = ICharacterSync::getInstance();
+ 				if (_CharSync != NULL)
+@@ -438,9 +411,7 @@ namespace RSMGR
+ 			// update the php interface
+ 			CRingSessionManagerWebItf::update();
+ 
+-			// the creations a session server did not answer
+-			if (!_PendingSessions.empty())
+-				dropStaleCreations();
++			dropStaleCreations();
+ 
+ //			// check for temporary assoc expiration
+ //			uint32 now = CTime::getSecondsSince1970();
+@@ -470,18 +441,14 @@ namespace RSMGR
+ 			{
+ 				nldebug("RSM : receive module down for session server '%s'", proxy->getModuleName().c_str());
+ 
+-				// the creations asked of this server are not answered: the sessions stay planned and can be started again
+-				for (TPendingSessions::iterator itPending = _PendingSessions.begin(); itPending != _PendingSessions.end();)
++				// Requests that lose their server remain planned and can be retried.
++				vector<su::StartRequest> abandoned;
++				su::su_rsm_server_down(_Sessions.get(), proxy->getModuleProxyId(), &abandoned, appendStartRequest);
++				for (const auto &request : abandoned)
+ 				{
+-					if (itPending->Server == proxy)
+-					{
+-						nlinfo("RSM : session server '%s' is down before it created session %u", proxy->getModuleName().c_str(), itPending->SessionId.asInt());
+-						if (itPending->From != NULL)
+-							invokeResult(itPending->From, (itPending->CharId) >> 4, 5, "Session server failure");
+-						itPending = _PendingSessions.erase(itPending);
+-					}
+-					else
+-						++itPending;
++					nlinfo("RSM : session server '%s' is down before it created session %u",
++						proxy->getModuleName().c_str(), request.session);
++					replyToStart(request, 5, "Session server failure");
+ 				}
+ 
+ 				// lock any sessions that belong to this module (because we don't now if
+@@ -495,31 +462,8 @@ namespace RSMGR
+ 						CSessionPtr session = CSession::load(_RingDb, sessionId.asInt(), __FILE__, __LINE__);
+ 						BOMB_IF(session == NULL, "Failed to load session "<<sessionId<<" from database, but the session is running a some DSS", continue);
+ 
+-						// lock the session
+-						session->setState(TSessionState::ss_locked);
+-						session->update(_RingDb);
+-
+-						// store it in the locked session set
+-						_TemporaryLockedSession.insert(sessionId);
+-
+-						{
+-							// check if we have a web callback pending
+-							TPendingSessions::iterator it(_PendingSessions.begin());
+-							while (it != _PendingSessions.end())
+-							{
+-								if (it->SessionId == sessionId)
+-								{
+-									// session server failure !
+-									invokeResult(it->From, (it->CharId)>>4, 5, "Session server failure");
+-									_PendingSessions.erase(it);
+-									// restart because the iterator is invalid
+-									it = _PendingSessions.begin();
+-								}
+-								else
+-									++it;
+-							}
+-
+-						}
++						if (!lockForRecovery(session))
++							nlwarning("RSM : could not lock session %u on server departure", sessionId.asInt());
+ 
+ 						{
+ 							// check if we have a web callback pending for session join
+@@ -616,20 +560,21 @@ namespace RSMGR
+ 			if (session == NULL)
+ 				return false;
+ 
+-			// the session exist, close it
+-			if (session->getState() != TSessionState::ss_open
+-				&& session->getState() != TSessionState::ss_locked)
++			const auto previous = session->getState();
++			const uint32 next = su::su_rsm_transition(previous.getValue(), su::SessionTransition::Close);
++			if (next == 0)
++				return false;
++
++			const uint32 previousDuration = session->getFinalDuration();
++			session->setState(static_cast<TSessionState::TValues>(next));
++			session->setFinalDuration(su::su_rsm_final_duration(session->getStartDate(), CTime::getSecondsSince1970()));
++			if (!session->update(_RingDb))
+ 			{
+-				nldebug("RSM : closeSession : the session %u is in state '%s', must be open or locked", sessionId.asInt(), session->getState().toString().c_str());
++				session->setState(previous);
++				session->setFinalDuration(previousDuration);
+ 				return false;
+ 			}
+-
+-			session->setState(TSessionState::ss_closed);
+-			// the time the session ran, from its start to now (none without a start date, or with one after now)
+-			uint32 startDate = session->getStartDate();
+-			uint32 closeDate = NLMISC::CTime::getSecondsSince1970();
+-			session->setFinalDuration((startDate != 0 && closeDate > startDate) ? closeDate - startDate : 0);
+-			session->update(_RingDb);
++			su::su_rsm_forget_lock(_Sessions.get(), sessionId.asInt());
+ 
+ //			// update the temporary shard assocs if needed
+ //			TTemporaryShardAssocs::iterator it(_TemporaryShardAssocs.find(session->getOwnerId()));
+@@ -702,38 +647,51 @@ namespace RSMGR
+ 		}
+ 
+ 
+-		/** Drop the pending creations that no session server answered within s_PendingCreationTimeout: a session server
+-		 *	does not answer every request (a session it has already, a type it does not host), and its answer can be
+-		 *	lost. The web connection waiting for one has given up by then: it is not answered.
+-		 */
++		bool persistState(CSessionPtr &session, su::SessionTransition transition)
++		{
++			const auto previous = session->getState();
++			const uint32 next = su::su_rsm_transition(previous.getValue(), transition);
++			if (next == 0)
++				return false;
++			session->setState(static_cast<TSessionState::TValues>(next));
++			if (session->update(_RingDb))
++				return true;
++			session->setState(previous);
++			return false;
++		}
++
++		bool lockForRecovery(CSessionPtr &session)
++		{
++			if (!persistState(session, su::SessionTransition::Lock))
++				return false;
++			su::su_rsm_record_lock(_Sessions.get(), session->getObjectId(), session->getHostShardId());
++			return true;
++		}
++
++		static void appendStartRequest(void *out, const su::StartRequest *request) noexcept
++		{
++			static_cast<vector<su::StartRequest> *>(out)->push_back(*request);
++		}
++
++		void replyToStart(const su::StartRequest &request, uint32 code, const string &message)
++		{
++			if (request.webSocket)
++				invokeResult(reinterpret_cast<TSockId>(request.webSocket), request.character >> 4, code, message);
++		}
++
+ 		void dropStaleCreations()
+ 		{
+-			uint32 now = CTime::getSecondsSince1970();
+-			for (TPendingSessions::iterator itPending = _PendingSessions.begin(); itPending != _PendingSessions.end();)
+-			{
+-				if (now > itPending->CreationDate + s_PendingCreationTimeout)
+-				{
+-					nlwarning("RSM : session server '%s' did not answer the creation of session %u of char %u within %u seconds: it can be started again",
+-					    itPending->Server->getModuleName().c_str(), itPending->SessionId.asInt(), itPending->CharId, s_PendingCreationTimeout);
+-					itPending = _PendingSessions.erase(itPending);
+-				}
+-				else
+-				{
+-					++itPending;
+-				}
+-			}
++			vector<su::StartRequest> expired;
++			su::su_rsm_expire(_Sessions.get(), &expired, appendStartRequest);
++			for (const auto &request : expired)
++				nlwarning("RSM : session server %u did not answer the creation of session %u of char %u within 60 seconds: it can be started again",
++					request.server, request.session, request.character);
+ 		}
+ 
+-		/// True while a session server has been asked to create the session and has not answered (see dropStaleCreations)
+ 		bool isCreationPending(TSessionId sessionId)
+ 		{
+ 			dropStaleCreations();
+-			for (TPendingSessions::const_iterator itPending = _PendingSessions.begin(); itPending != _PendingSessions.end(); ++itPending)
+-			{
+-				if (itPending->SessionId == sessionId)
+-					return true;
+-			}
+-			return false;
++			return su::su_rsm_is_starting(_Sessions.get(), sessionId.asInt());
+ 		}
+ 
+ 		/** A text for a column of the ring database, cut to the column (see fitToColumn). What a client or a web page
+@@ -920,7 +878,7 @@ namespace RSMGR
+ 				// ok, the session is known
+ 
+ 				// check that the session is open or locked
+-				if (session->getState() != TSessionState::ss_open && session->getState() != TSessionState::ss_locked)
++				if (su::su_rsm_transition(session->getState().getValue(), su::SessionTransition::Recover) == 0)
+ 				{
+ 					nlwarning("registerDSS : The session %u open hosted by '%s' is '%s', asking DSS to close it",
+ 						 static_cast<uint32>(rsi.getSessionId()),
+@@ -953,70 +911,34 @@ namespace RSMGR
+ 					continue;
+ 				}
+ 
+-				ssi.HostedSessions.insert(make_pair(rsi.getSessionId(), rsi));
+-				ssi.NbTotalPlayingChars += rsi.getNbPlayingChars();
+-
+-				_SessionIndex.insert(make_pair(rsi.getSessionId(), sender));
+-
+-				// reopen temporary locked session
+-				if (_TemporaryLockedSession.find(rsi.getSessionId()) != _TemporaryLockedSession.end())
++				if (su::su_rsm_needs_recovery(_Sessions.get(), rsi.getSessionId()))
+ 				{
+-//					CSessionPtr session = CSession::load(_RingDb, rsi.getSessionId(), __FILE__, __LINE__);
+-//					if (session == NULL)
+-//					{
+-//						nlwarning("registerDSS : can't load the session %u hosted by '%s'", rsi.getSessionId(), sender->getModuleName().c_str());
+-//					}
+-//					else
++					if (!persistState(session, su::SessionTransition::Recover))
+ 					{
+-						session->setState(TSessionState::ss_open);
+-						session->update(_RingDb);
++						nlwarning("RSM : failed to recover session %u", static_cast<uint32>(rsi.getSessionId()));
++						CRingSessionManagerClientProxy(sender).closeSession(this, TSessionId(rsi.getSessionId()));
++						continue;
+ 					}
+-
+-					_TemporaryLockedSession.erase(rsi.getSessionId());
++					su::su_rsm_forget_lock(_Sessions.get(), rsi.getSessionId());
+ 				}
+ 
+-//				// update the temporary shard assoc
+-//				TTemporaryShardAssoc tsa;
+-//				tsa.SessionId = TSessionId(session->getObjectId());
+-//				tsa.SessionClosedDate = 0;
+-//				tsa.DSSProxy = sender;
+-//				_TemporaryShardAssocs[session->getOwnerId()] = tsa;
++				ssi.HostedSessions.insert(make_pair(rsi.getSessionId(), rsi));
++				ssi.NbTotalPlayingChars += rsi.getNbPlayingChars();
++				_SessionIndex.insert(make_pair(rsi.getSessionId(), sender));
+ 			}
+ 
+-				// close any session associated to this shard/type of session and not open on the server
++			// A returning shard reports all sessions it still hosts.
++			vector<uint32> lost;
++			const auto collect = [](void *out, uint32 id) noexcept {
++				static_cast<vector<uint32> *>(out)->push_back(id);
++			};
++			su::su_rsm_locked_on_shard(_Sessions.get(), shardId, &lost, collect);
++			for (uint32 id : lost)
+ 			{
+-restartLoop:
+-				list<TSessionId>	sessionToClose;
+-
+-				// first; look for sessions to close
+-				TSessionSet::iterator first(_TemporaryLockedSession.begin()), last(_TemporaryLockedSession.end());
+-				for (; first != last; ++first)
+-				{
+-					TSessionId sessionId = *first;
+-					CSessionPtr session = CSession::load(_RingDb, sessionId.asInt(), __FILE__, __LINE__);
+-					BOMB_IF(session == NULL, "RSM: registerDSS : failed to load session "<<sessionId<<" from database", _TemporaryLockedSession.erase(first); goto restartLoop);
+-
+-					if (session->getHostShardId() == shardId)
+-					{
+-						// this session is no more alive, we need to close it
+-						sessionToClose.push_back(sessionId);
+-					}
+-				}
+-
+-				// second, close the sessions
+-				while (!sessionToClose.empty())
+-				{
+-					TSessionId sessionId = sessionToClose.front();
+-
+-					nlinfo("RSM:registerDSS : closing dead session %u", sessionId.asInt());
+-
+-					closeSession(sessionId);
+-					_TemporaryLockedSession.erase(sessionId);
+-					sessionToClose.pop_front();
+-				}
+-
++				nlinfo("RSM:registerDSS : closing dead session %u", id);
++				if (!closeSession(TSessionId(id)))
++					nlwarning("RSM : failed to close lost session %u", id);
+ 			}
+-
+ 			_SessionServers[sender] = ssi;
+ 		}
+ 
+@@ -1024,113 +946,67 @@ restartLoop:
+ 		virtual void sessionCreated(NLNET::IModuleProxy *sender, const RSMGR::TRunningSessionInfo &sessionInfo)
+ 		{
+ 			H_AUTO(SessionManager_sessionCreated);
+-
+-			nldebug("RSM : DSS '%s' report session %u created", sender->getModuleName().c_str(), static_cast<uint32>(sessionInfo.getSessionId()));
+-			TSockId from = NULL;
+-			// retrieve the pending session creation
+-			TPendingSessions::iterator it3=_PendingSessions.begin();
+-			while (it3 != _PendingSessions.end() && it3->SessionId.asInt() != sessionInfo.getSessionId())
+-				++it3;
+-			if( it3 != _PendingSessions.end())
+-			{
+-				from = it3->From;
+-			}
+-			else
++			const uint32 id = sessionInfo.getSessionId();
++			auto server = _SessionServers.find(sender);
++			if (server == _SessionServers.end())
+ 			{
+-				nlwarning("reportSessionEvent : can't find the pending web session for session %u",
+-					static_cast<uint32>(sessionInfo.getSessionId()));
+-			}
+-
+-
+-
+-			TSessionServers::iterator it(_SessionServers.find(sender));
+-			if (it == _SessionServers.end())
+-			{
+-				nlwarning("Module '%s' send sessionCreated but is unknown here",
+-					sender->getModuleName().c_str());
+-
+-				if (from != NULL)
+-					invokeResult(from, (it3->CharId) >> 4, 5, "Session server failure");
+-				if (it3 != _PendingSessions.end())
+-					_PendingSessions.erase(it3);
++				nlwarning("RSM : unknown server '%s' reported session %u", sender->getModuleName().c_str(), id);
+ 				return;
+ 			}
+ 
+-			TSessionServerInfo &ssi = it->second;
+-			TSessionServerInfo::THostedSessions::iterator it2(ssi.HostedSessions.find(sessionInfo.getSessionId()));
++			auto existingHost = _SessionIndex.find(id);
++			if (existingHost != _SessionIndex.end() && existingHost->second == sender)
++				return; // An acknowledgement already committed on this server.
+ 
+-			if (it2 != ssi.HostedSessions.end())
++			dropStaleCreations();
++			su::StartRequest request{};
++			const auto reply = su::su_rsm_acknowledge(_Sessions.get(), id, sender->getModuleProxyId(), &request);
++			CRingSessionManagerClientProxy client(sender);
++			if (reply != su::StartReply::Expected)
+ 			{
+-				nlwarning("Server '%s' send sessionCreated for session %u that I already set on it",
+-					sender->getModuleName().c_str(),
+-					static_cast<uint32>(sessionInfo.getSessionId()));
+-				if (from != NULL)
+-					invokeResult(from, (it3->CharId) >> 4, 5, "Session server failure");
+-				if (it3 != _PendingSessions.end())
+-					_PendingSessions.erase(it3);
++				nlwarning("RSM : unexpected creation of session %u from '%s', closing that copy", id, sender->getModuleName().c_str());
++				client.closeSession(this, TSessionId(id));
+ 				return;
+ 			}
+ 
+-			CSessionPtr session = CSession::load(_RingDb, sessionInfo.getSessionId(), __FILE__, __LINE__);
++			auto session = CSession::load(_RingDb, id, __FILE__, __LINE__);
+ 			if (session == NULL)
+ 			{
+-				// (as registerDSS does for a session it does not know: one that was cancelled while it was created)
+-				nlwarning("Module %s send sessionCreated for session %u, but session is unknown in db: asking it to close the session",
+-					sender->getModuleName().c_str(),
+-					static_cast<uint32>(sessionInfo.getSessionId()));
+-				CRingSessionManagerClientProxy smc(sender);
+-				smc.closeSession(this, sessionInfo.getSessionId());
+-				if (from != NULL)
+-					invokeResult(from, (it3->CharId) >> 4, 1, "Session not found");
+-				if (it3 != _PendingSessions.end())
+-					_PendingSessions.erase(it3);
++				client.closeSession(this, TSessionId(id));
++				replyToStart(request, 1, "Session not found");
+ 				return;
+ 			}
+ 
+-			// A session runs on one session server. Another server that reports it too is told to close its copy,
+-			// which it does not report back, as this one is not set on it.
+-			TSessionServersIdx::const_iterator itHost(_SessionIndex.find(sessionInfo.getSessionId()));
+-			if (itHost != _SessionIndex.end())
++			const auto previous = session->getState();
++			const uint32 next = su::su_rsm_transition(previous.getValue(), su::SessionTransition::Created);
++			if (existingHost != _SessionIndex.end() || next == 0 || session->getOwnerId() != request.character ||
++				static_cast<uint32>(session->getSessionType().getValue()) != request.kind)
+ 			{
+-				nlwarning("RSM : sessionCreated : '%s' reports session %u, which '%s' hosts already: asking '%s' to close it",
+-				    sender->getModuleName().c_str(), static_cast<uint32>(sessionInfo.getSessionId()),
+-				    itHost->second->getModuleName().c_str(), sender->getModuleName().c_str());
+-				CRingSessionManagerClientProxy smc(sender);
+-				smc.closeSession(this, sessionInfo.getSessionId());
+-				if (it3 != _PendingSessions.end())
+-				{
+-					if (from != NULL)
+-						invokeResult(from, (it3->CharId) >> 4, 5, "Session server failure");
+-					_PendingSessions.erase(it3);
+-				}
++				client.closeSession(this, TSessionId(id));
++				replyToStart(request, 5, "Session server failure");
+ 				return;
+ 			}
+ 
+-			// set session info
+-			ssi.HostedSessions.insert(make_pair(sessionInfo.getSessionId(), sessionInfo));
+-			// update the index
+-			_SessionIndex.insert(make_pair(sessionInfo.getSessionId(), sender));
+-
+-			// update session database
+-			session->setState(TSessionState::ss_open);
+-			session->setHostShardId(ssi.ShardId);
+-			session->setStartDate(NLMISC::CTime::getSecondsSince1970());
+-			// save the changes
+-			session->update(_RingDb);
+-
+-			// the creation is done: its pending entry goes, whether or not the web connection that asked for it is
+-			// still there to be answered
+-			if (it3 != _PendingSessions.end())
++			auto &info = server->second;
++			const uint32 previousShard = session->getHostShardId();
++			const uint32 previousStart = session->getStartDate();
++			session->setState(static_cast<TSessionState::TValues>(next));
++			session->setHostShardId(info.ShardId);
++			session->setStartDate(CTime::getSecondsSince1970());
++			if (!session->update(_RingDb))
+ 			{
+-				/// callback the web that is waiting for session startup
+-				// ok, the session is created
+-				if (from != NULL)
+-					invokeResult(from, (it3->CharId) >> 4, 0, "");
+-
+-				_PendingSessions.erase(it3);
++				session->setState(previous);
++				session->setHostShardId(previousShard);
++				session->setStartDate(previousStart);
++				client.closeSession(this, TSessionId(id));
++				replyToStart(request, 5, "Database failure");
++				return;
+ 			}
+ 
+-			// that all
++			info.HostedSessions.insert(make_pair(TSessionId(id), sessionInfo));
++			info.NbTotalPlayingChars += sessionInfo.getNbPlayingChars();
++			_SessionIndex.insert(make_pair(TSessionId(id), sender));
++			replyToStart(request, 0, "");
+ 		}
+ 
+ 		// The session report an event.
+@@ -1214,9 +1090,12 @@ restartLoop:
+ 				break;
+ 			case TSessionEvent::se_char_leave:
+ 				{
+-					if (ssi.NbTotalPlayingChars > 0)
+-						--ssi.NbTotalPlayingChars;
+-					rsi.setNbPlayingChars(rsi.getNbPlayingChars()-1);
++					if (rsi.getNbPlayingChars() > 0)
++					{
++						if (ssi.NbTotalPlayingChars > 0)
++							--ssi.NbTotalPlayingChars;
++						rsi.setNbPlayingChars(rsi.getNbPlayingChars()-1);
++					}
+ 				}
+ 				break;
+ 			}
+@@ -1858,19 +1737,7 @@ endOfWelcomeUserResult:
+ 			nldebug("RSM : disconnection on web interface from %s", from->getTcpSock()->remoteAddr().asString().c_str());
+ 			// we have lost a browser connection
+ 
+-			// cleanup pending session creation
+-			{
+-  				TPendingSessions::iterator first(_PendingSessions.begin()), last(_PendingSessions.end());
+-				for (; first != last; ++first)
+-				{
+-					TPendingSessionCreateInfo &psci = *first;
+-
+-					if (psci.From == from)
+-					{
+-						psci.From = NULL;
+-					}
+-				}
+-			}
++			su::su_rsm_detach_web(_Sessions.get(), reinterpret_cast<std::uintptr_t>(from));
+ 			// cleanup pending join session
+ 			{
+ 				TPendingJoins::iterator first(_PendingJoins.begin()), last(_PendingJoins.end());
+@@ -1942,7 +1809,7 @@ endOfWelcomeUserResult:
+ 
+ 			// The scenario service hosts edition and animation sessions only (CServerEditionModule::createSession)
+ 			TSessionType st(sessionType);
+-			if (st != TSessionType::st_edit && st != TSessionType::st_anim)
++			if (!su::su_rsm_hosted_type(st.getValue()))
+ 			{
+ 				// failed !, invalid session type
+ 				scheduleSessionResult(from, charId, TSessionId(0), 1, "Invalid session type");
+@@ -2300,7 +2167,12 @@ endOfWelcomeUserResult:
+ 			}
+ 
+ 			// remove the session from database
+-			session->remove(_RingDb);
++			if (!session->remove(_RingDb))
++			{
++				invokeResult(from, charId >> 4, 5, "Database failure");
++				return;
++			}
++			su::su_rsm_forget_lock(_Sessions.get(), sessionId.asInt());
+ 
+ 			// return result ok
+ 			invokeResult(from, charId>>4, 0, "");
+@@ -2341,7 +2213,7 @@ endOfWelcomeUserResult:
+ 			}
+ 
+ 			// The scenario service hosts edition and animation sessions only (CServerEditionModule::createSession)
+-			if (session->getSessionType() != TSessionType::st_edit && session->getSessionType() != TSessionType::st_anim)
++			if (!su::su_rsm_hosted_type(session->getSessionType().getValue()))
+ 			{
+ 				nlwarning("RSM : on_startSession : session %u of char %u is of type '%s', which no scenario service hosts: not started",
+ 				    sessionId.asInt(), charId, session->getSessionType().toString().c_str());
+@@ -2352,7 +2224,7 @@ endOfWelcomeUserResult:
+ 			// Only a planned session is started. One that is open or locked runs already, and a closed one is
+ 			// planned again before its start, which the join of the edit session of its owner does
+ 			// (on_joinEditSession).
+-			if (session->getState() != TSessionState::ss_planned)
++			if (su::su_rsm_transition(session->getState().getValue(), su::SessionTransition::Created) == 0)
+ 			{
+ 				nlwarning("RSM : on_startSession : session %u of char %u is in state '%s', only a planned session is started: not started",
+ 				    sessionId.asInt(), charId, session->getState().toString().c_str());
+@@ -2365,7 +2237,7 @@ endOfWelcomeUserResult:
+ 
+ 			// A session whose start a session server has been asked for stays planned until that server answers:
+ 			// a second start would create it a second time.
+-			if (isCreationPending(sessionId))
++			if (isCreationPending(sessionId) || su::su_rsm_owner_starting(_Sessions.get(), charId, session->getSessionType().getValue()))
+ 			{
+ 				nlwarning("RSM : on_startSession : session %u of char %u is being started already: not started again",
+ 				    sessionId.asInt(), charId);
+@@ -2394,8 +2266,11 @@ endOfWelcomeUserResult:
+ 			{
+ 				nlinfo("RSM : on_startSession : char %u starts session %u, its locked session %u of the same type is closed",
+ 				    charId, sessionId.asInt(), lockedSessions[i]);
+-				closeSession(TSessionId(lockedSessions[i]));
+-				_TemporaryLockedSession.erase(TSessionId(lockedSessions[i]));
++				if (!closeSession(TSessionId(lockedSessions[i])))
++				{
++					invokeResult(from, charId >> 4, 5, "Database failure");
++					return;
++				}
+ 			}
+ 
+ 			// check that the user don't run more one session of the same type
+@@ -2433,21 +2308,10 @@ endOfWelcomeUserResult:
+ 					}
+ 				}
+ 			}
+-			// if the character has an active temporary assoc with a shard, select it,
+-//			TTemporaryShardAssocs::iterator it(_TemporaryShardAssocs.find(charId));
+-//			if (it != _TemporaryShardAssocs.end())
+-//			{
+-//				best = _SessionServers.find(it->second.DSSProxy);
+-//				nlassert(best != _SessionServers.end());
+-//			}
+-//			else
+-			// why the session servers that are up were not taken, for the answer when none is
+ 			string refusedDetail;
+ 			if (best == _SessionServers.end())
+ 			{
+-				// still no server choose, choose the best one
+ 				TPermissionRows permissionRows;
+-				// load the nel user for permissions
+ 				CNelUserPtr nelUser = CNelUser::load(_NelDb, character->getUserId(), __FILE__, __LINE__);
+ 				BOMB_IF(nelUser == NULL, "RSM:on_StartSession: failed to load ring user "<<character->getUserId()<<"from the database", invokeResult(from, charId>>4, 6, "Nel user not found"); return);
+ 				if (!_DontUsePerm)
+@@ -2455,44 +2319,26 @@ endOfWelcomeUserResult:
+ 					BOMB_IF(!loadUserPermissionRows(charId >> 4, permissionRows), "RSM:on_startSession : failed to load the permission rows of user " << (charId >> 4), invokeResult(from, charId >> 4, 5, "Database failure"); return);
+ 				}
+ 
+-				// otherwise, look for the least loaded one
+-				TSessionServers::iterator first(_SessionServers.begin()), last(_SessionServers.end());
+-
+-				for (; first != last; ++first)
++				vector<su::HostCandidate> candidates;
++				candidates.reserve(_SessionServers.size());
++				for (const auto &[proxy, info] : _SessionServers)
+ 				{
+-					TSessionServerInfo &ssi = first->second;
+-					if (best == _SessionServers.end() || best->second.NbTotalPlayingChars > ssi.NbTotalPlayingChars)
++					CShardPtr shard = CShard::load(_RingDb, info.ShardId, __FILE__, __LINE__);
++					if (shard == NULL || !shard->getWSOnline() || shard->getRequiredState() == TAccessLevel::ds_close)
++						continue;
++					if (mayUseShard(permissionRows, info.ShardId, shard->getRequiredState()))
++						candidates.push_back({proxy->getModuleProxyId(), info.NbTotalPlayingChars});
++					else
+ 					{
+-						// check shard state and user permission matches
+-						CShardPtr shard = CShard::load(_RingDb, ssi.ShardId, __FILE__, __LINE__);
+-						if (shard == NULL)
+-							continue;
+-						if (shard->getWSOnline() && shard->getRequiredState() != TAccessLevel::ds_close)
+-						{
+-							// check the permission of the player on this shard
+-							if (mayUseShard(permissionRows, ssi.ShardId, shard->getRequiredState()))
+-							{
+-								// ok, this one is accessible
+-								// this server is better (i.e had less player in it)
+-								best = first;
+-
+-//								// Store the temporary assoc between character and shard
+-//								TTemporaryShardAssoc tsa;
+-//								tsa.SessionId = sessionId.asInt();
+-//								tsa.SessionClosedDate = 0;
+-//								tsa.DSSProxy = best->first;
+-//								_TemporaryShardAssocs[charId] = tsa;
+-//
+-							}
+-							else
+-							{
+-								if (!refusedDetail.empty())
+-									refusedDetail += "; ";
+-								refusedDetail += toString("%s is %s", shardLabel(ssi.ShardId, TSessionId(0)).c_str(), shardRefusalReason(permissionRows, ssi.ShardId, shard->getRequiredState()).c_str());
+-							}
+-						}
++						if (!refusedDetail.empty())
++							refusedDetail += "; ";
++						refusedDetail += toString("%s is %s", shardLabel(info.ShardId, TSessionId(0)).c_str(),
++							shardRefusalReason(permissionRows, info.ShardId, shard->getRequiredState()).c_str());
+ 					}
+ 				}
++				uint32 chosen = 0;
++				if (su::su_rsm_choose_host(candidates.data(), candidates.size(), &chosen))
++					best = _SessionServers.find(IModuleManager::getInstance().getModuleProxy(chosen));
+ 			}
+ 			if (best == _SessionServers.end())
+ 			{
+@@ -2524,14 +2370,13 @@ endOfWelcomeUserResult:
+ 
+ 			IModuleProxy *server = best->first;
+ 
+-			// insert pending session info
+-			TPendingSessionCreateInfo psci;
+-			psci.CharId = charId;
+-			psci.From = from;
+-			psci.SessionId = sessionId;
+-			psci.Server = server;
+-			psci.CreationDate = CTime::getSecondsSince1970();
+-			_PendingSessions.push_back(psci);
++			const su::StartRequest request{sessionId.asInt(), charId, server->getModuleProxyId(),
++				static_cast<uint32>(session->getSessionType().getValue()), reinterpret_cast<std::uintptr_t>(from)};
++			if (!su::su_rsm_start(_Sessions.get(), &request))
++			{
++				invokeResult(from, charId >> 4, 4, "Session is already running");
++				return;
++			}
+ 
+ 			// ask the session server to open the session
+ 			CRingSessionManagerClientProxy rsmc(server);
+@@ -4456,14 +4301,12 @@ endOfWelcomeUserResult:
+ 			}
+ 			if (session->getState() != TSessionState::ss_open)
+ 			{
+-				if (session->getState() == TSessionState::ss_locked)
++				if (!persistState(session, su::SessionTransition::ReplanEdit))
+ 				{
+-					// remove the session from the temporary locked one's
+-					_TemporaryLockedSession.erase(session->getObjectId());
++					joinSessionResult(from, charId >> 4, sessionId, 11, "Database error", TSessionPartStatus::invalid_val);
++					return;
+ 				}
+-
+-				session->setState(TSessionState::ss_planned);
+-				session->update(_RingDb);
++				su::su_rsm_forget_lock(_Sessions.get(), session->getObjectId());
+ 
+ 				joinSessionResult(from, charId>>4, sessionId, 15, "Session is not open", TSessionPartStatus::invalid_val);
+ 				return;

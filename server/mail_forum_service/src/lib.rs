@@ -4,8 +4,10 @@
 
 mod incoming;
 mod mailbox;
+mod notification;
 
 use nel::{Bytes, TextSink, emit_text, wire::BinaryWriter};
+use notification::MailboxRequest;
 use std::{io, path::Path};
 
 fn text(data: &[u8]) -> io::Result<&str> {
@@ -28,6 +30,47 @@ fn failure(sink: TextSink, operation: &str, error: &io::Error) {
 // text and notification payloads before returning.
 
 type NoticeSink = extern "C" fn(Bytes);
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mfs_handle_mailbox(
+    web_root: Bytes,
+    operation: Bytes,
+    payload: Bytes,
+    text_mode: bool,
+    send: NoticeSink,
+    warn: TextSink,
+) {
+    let operation = unsafe { operation.as_slice() };
+    let request = match MailboxRequest::decode(operation, unsafe { payload.as_slice() }, text_mode)
+    {
+        Ok(request) => request,
+        Err(error) => {
+            failure(
+                warn,
+                &format!("decode {}", String::from_utf8_lossy(operation)),
+                &error,
+            );
+            return;
+        }
+    };
+    // The decoded fields borrow the native message only until this call returns.
+    unsafe {
+        match request {
+            MailboxRequest::Open(shard, user, cookie) => {
+                mfs_open_session(web_root, shard, user.into(), cookie.into(), send, warn)
+            }
+            MailboxRequest::Close(shard, user) => {
+                mfs_close_session(web_root, shard, user.into(), warn)
+            }
+            MailboxRequest::Remove(shard, name) => {
+                mfs_remove_home(web_root, shard, name.into(), warn)
+            }
+            MailboxRequest::Rename(shard, from, to) => {
+                mfs_rename_home(web_root, shard, from.into(), to.into(), warn)
+            }
+        }
+    }
+}
 
 fn emit_notice(
     send: NoticeSink,
@@ -76,8 +119,7 @@ unsafe extern "C" fn mfs_close_session(web_root: Bytes, shard: u32, user: Bytes,
     }
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn mfs_remove_home(web_root: Bytes, shard: u32, name: Bytes, warn: TextSink) {
+unsafe fn mfs_remove_home(web_root: Bytes, shard: u32, name: Bytes, warn: TextSink) {
     if let Err(error) = root(unsafe { web_root.as_slice() })
         .and_then(|root| mailbox::remove(root, shard, unsafe { name.as_slice() }))
     {

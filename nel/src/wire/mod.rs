@@ -5,7 +5,14 @@
 mod binary;
 mod frame;
 mod message;
+pub(crate) mod naming;
+mod peer;
+mod text;
+
+pub(crate) use frame::{decode_length, encode_length};
 
 pub use binary::{BinaryReader, BinaryWriter};
 pub use frame::{DEFAULT_FRAME_LIMIT, FrameCodec};
 pub use message::{Message, MessageKind, StreamFormat};
+pub use peer::PeerIdentification;
+pub use text::TextReader;

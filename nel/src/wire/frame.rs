@@ -7,6 +7,15 @@ use std::{io, mem};
 pub const DEFAULT_FRAME_LIMIT: u32 = 10 * 1024 * 1024;
 const HEADER_SIZE: usize = size_of::<u32>();
 
+pub(crate) fn encode_length(len: u32) -> [u8; HEADER_SIZE] {
+    len.to_be_bytes()
+}
+
+pub(crate) fn decode_length(prefix: [u8; HEADER_SIZE], limit: u32) -> Result<u32, u32> {
+    let len = u32::from_be_bytes(prefix);
+    if len > limit { Err(len) } else { Ok(len) }
+}
+
 /// NeL frames begin with a big-endian payload length that excludes the prefix.
 /// A decoder belongs to one byte stream and retains partially received frames.
 pub struct FrameCodec {
@@ -49,16 +58,15 @@ impl FrameCodec {
                     break;
                 }
 
-                let len = u32::from_be_bytes(self.header);
                 self.header_len = 0;
-                if len == 0 {
-                    continue;
-                }
-                if len > self.limit {
-                    return Err(io::Error::new(
+                let len = decode_length(self.header, self.limit).map_err(|_| {
+                    io::Error::new(
                         io::ErrorKind::InvalidData,
                         "NeL frame exceeds the configured size limit",
-                    ));
+                    )
+                })?;
+                if len == 0 {
+                    continue;
                 }
                 self.payload_len = len as usize;
             }
@@ -116,7 +124,7 @@ impl FrameCodec {
         let len = len.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid NeL frame length")
         })?;
-        stream.write_all(&len.to_be_bytes())?;
+        stream.write_all(&encode_length(len))?;
         stream.write_all(payload)
     }
 }

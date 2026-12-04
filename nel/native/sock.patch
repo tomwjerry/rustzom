@@ -1,0 +1,280 @@
+diff --git a/sock.cpp b/sock.cpp
+index 2ad7c1f1a..75143f8f0 100644
+--- a/sock.cpp
++++ b/sock.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include "nel/net/sock.h"
+ #include "nel/net/net_log.h"
++#include "socket_bridge.h"
+ #include "nel/misc/time_nl.h"
+ #include "nel/misc/hierarchical_timer.h"
+ #include "nel/misc/atomic.h"
+@@ -336,12 +337,12 @@ CSock::CSock(SOCKET sock, const CInetAddress &remoteaddr)
+ static SOCKET createSocketInternal(int &family, int familyA, int familyB, int type, int protocol)
+ {
+ 	// First try IPv6
+-	SOCKET res = (SOCKET)socket(familyA, type, protocol); // or IPPROTO_IP (=0) ?
++	SOCKET res = nel_bridge::openSocket(familyA, type, protocol); // or IPPROTO_IP (=0) ?
+ 	if (res == INVALID_SOCKET)
+ 	{
+ 		// Fallback to IPv4
+ 		nlwarning("Could not create a socket of the preferred socket family %i, create a socket with family %i, the system may lack IPv6 support", familyA , familyB);
+-		res = (SOCKET)socket(familyB, type, protocol);
++		res = nel_bridge::openSocket(familyB, type, protocol);
+ 		if (res == INVALID_SOCKET)
+ 		{
+ 			family = AF_UNSPEC;
+@@ -384,7 +385,7 @@ void CSock::createSocket(int type, int protocol)
+ 		{
+ 			nlwarning("Could not disable IPV6_V6ONLY flag, this means we're running on a legacy OS, and IPv4 is preferred");
+ #ifdef NL_OS_WINDOWS
+-			closesocket(_Sock);
++			nel_bridge::nel_socket_close(_Sock);
+ #elif defined NL_OS_UNIX
+ 			::close(_Sock);
+ #endif
+@@ -427,7 +428,7 @@ void CSock::close()
+ 	// preset to invalid to bypass exception in listen thread
+ 	_Sock = INVALID_SOCKET;
+ #ifdef NL_OS_WINDOWS
+-	closesocket( sockToClose );
++	nel_bridge::nel_socket_close(sockToClose);
+ #elif defined NL_OS_UNIX
+ 	::close( sockToClose );
+ #endif
+@@ -455,7 +456,7 @@ CSock::~CSock()
+ #ifdef NL_OS_WINDOWS
+ 			shutdown( _Sock, SD_BOTH );
+ 		}
+-		closesocket( _Sock );
++		nel_bridge::nel_socket_close(_Sock);
+ #elif defined NL_OS_UNIX
+ 			shutdown( _Sock, SHUT_RDWR );
+ 		}
+@@ -504,7 +505,7 @@ void CSock::connect(const CInetHost &addrs)
+ 
+ 		attempted = true;
+ 		// Connection (when _Sock is a datagram socket, connect establishes a default destination address)
+-		if (::connect(_Sock, (const sockaddr *)(&sockAddr), sizeOfSockAddr(sockAddr)) != 0)
++		if (nel_bridge::socketResult(nel_bridge::nel_socket_connect(_Sock, &sockAddr, sizeOfSockAddr(sockAddr))) != 0)
+ 		{
+ 			/*		if ( _Logging )
+ 					{
+@@ -600,174 +601,68 @@ void CSock::setLocalAddress()
+ /*
+  * Sends data, or returns false if it would block
+  */
+-CSock::TSockResult CSock::send( const uint8 *buffer, uint32& len, bool throw_exception )
++CSock::TSockResult CSock::send(const uint8 *buffer, uint32 &len, bool throw_exception)
+ {
+-	TTicks before = CTime::getPerformanceTime();
+-	len = ::send( _Sock, (const char*)buffer, len, 0 );
+-	_MaxSendTime = max( (uint32)(CTime::ticksToSecond(CTime::getPerformanceTime()-before)*1000.0f), _MaxSendTime );
++	const TTicks before = CTime::getPerformanceTime();
++	nel_bridge::SocketTransfer transfer{};
++	nel_bridge::nel_socket_write(_Sock, {buffer, len}, &transfer);
++	_MaxSendTime = max((uint32)(CTime::ticksToSecond(CTime::getPerformanceTime() - before) * 1000.0f), _MaxSendTime);
+ 
+-//	nldebug ("CSock::send(): Sent %d bytes to %d (%d)", len, _Sock, ERROR_NUM);
+-
+-	if ( _Logging )
++	if (transfer.status == nel_bridge::SocketStatus::WouldBlock)
+ 	{
+-//		LNETL0_DEBUG ("LNETL0: CSock::send(): Sent %d bytes to %d res: %d (%d)", realLen, _Sock, len, ERROR_NUM);
++		H_AUTO(L0SendWouldBlock);
++		WSASetLastError(transfer.error);
++		len = 0;
++		_Blocking = true;
++		return Ok;
+ 	}
+-
+-	if ( ((int)len) == SOCKET_ERROR )
++	if (transfer.status == nel_bridge::SocketStatus::Error)
+ 	{
+-		if ( ERROR_NUM == ERROR_WOULDBLOCK )
+-		{
+-			H_AUTO(L0SendWouldBlock);
+-			len = 0;
+-			//nlSleep(10);
+-			if (!_Blocking)
+-			{
+-				//nldebug("SendWouldBlock - %s / %s Entering snooze mode",_LocalAddr.asString().c_str(),_RemoteAddr.asString().c_str());
+-				_Blocking= true;
+-			}
+-			return Ok;
+-		}
+-		if ( throw_exception )
+-		{
+-#ifdef NL_OS_WINDOWS
+-			throw ESocket( NLMISC::toString( "Unable to send data: error %u", GetLastError() ).c_str() );
+-#else
+-			throw ESocket( "Unable to send data" );
+-#endif
+-		}
++		len = static_cast<uint32>(SOCKET_ERROR);
++		WSASetLastError(transfer.error);
++		if (throw_exception)
++			throw ESocket(NLMISC::toString("Unable to send data: error %u", transfer.error).c_str());
+ 		return Error;
+ 	}
+-	_BytesSent += len;
+ 
+-	if (_Blocking)
+-	{
+-		//nldebug("SendWouldBlock - %s / %s Leaving snooze mode",_LocalAddr.asString().c_str(),_RemoteAddr.asString().c_str());
+-		_Blocking= false;
+-	}
++	len = transfer.bytes;
++	_BytesSent += len;
++	_Blocking = false;
+ 	return Ok;
+ }
+ 
+-
+-
+ /*
+  * Receives data
+  */
+-CSock::TSockResult CSock::receive( uint8 *buffer, uint32& len, bool throw_exception )
++CSock::TSockResult CSock::receive(uint8 *buffer, uint32 &len, bool throw_exception)
+ {
+-	if ( _NonBlocking )
+-	{
+-		// Receive incoming message (only the received part)
+-		TTicks before = CTime::getPerformanceTime();
+-
+-		sint retLen = ::recv( _Sock, (char*)buffer, len, 0 );
+-
+-		//nlinfo ("CSock::receive(): NBM Received %d bytes to %d res: %d (%d)", realLen, _Sock, len, ERROR_NUM);
+-
+-		if ( _Logging )
+-		{
+-//			LNETL0_DEBUG ("LNETL0: CSock::receive(): NBM Received %d bytes to %d res: %d (%d)", realLen, _Sock, len, ERROR_NUM);
+-		}
+-
+-		_MaxReceiveTime = max( (uint32)(CTime::ticksToSecond(CTime::getPerformanceTime()-before)*1000.0f), _MaxReceiveTime );
++	const TTicks before = CTime::getPerformanceTime();
++	nel_bridge::SocketTransfer transfer{};
++	nel_bridge::nel_socket_read(_Sock, buffer, len, _NonBlocking, &transfer);
++	_MaxReceiveTime = max((uint32)(CTime::ticksToSecond(CTime::getPerformanceTime() - before) * 1000.0f), _MaxReceiveTime);
+ 
+-		switch (retLen)
+-		{
+-			// Graceful disconnection
+-			case 0 :
+-			{
+-				/*{
+-					CSynchronized<bool>::CAccessor sync( &_SyncConnected );
+-					sync.value() = false;
+-				}*/
+-				_Connected = false;
+-				if ( throw_exception )
+-				{
+-					throw ESocketConnectionClosed();
+-				}
+-				return CSock::ConnectionClosed;
+-			}
+-
+-			// Socket error or call would block
+-			case SOCKET_ERROR :
+-			{
+-				len = 0;
+-				if ( ERROR_NUM == ERROR_WOULDBLOCK )
+-				{
+-					// Call would block
+-					return CSock::WouldBlock;
+-				}
+-				else
+-				{
+-					// Socket error
+-					if ( throw_exception )
+-					{
+-						throw ESocket( "Unable to receive data" );
+-					}
+-					return CSock::Error;
+-				}
+-			}
+-		}
+-
+-		len = (uint32)retLen;
++	if (transfer.status != nel_bridge::SocketStatus::Closed || !_NonBlocking)
++	{
++		len = transfer.bytes;
++		_BytesReceived += len;
+ 	}
+-	else // Blocking Mode
++	if (transfer.status == nel_bridge::SocketStatus::Closed)
+ 	{
+-		// Receive incoming message, waiting until a complete message has arrived
+-		uint total = 0;
+-		sint brecvd;
+-
+-		while ( total < len )
+-		{
+-			TTicks before = CTime::getPerformanceTime();
+-			brecvd = ::recv( _Sock, (char*)(buffer+total), len-total, 0 );
+-
+-//			nlinfo ("CSock::receive(): BM Received %d bytes to %d res: %d (%d) total %d", len, _Sock, brecvd, ERROR_NUM, total);
+-
+-			_MaxReceiveTime = max( (uint32)(CTime::ticksToSecond(CTime::getPerformanceTime()-before)*1000.0f), _MaxReceiveTime );
+-
+-			switch ( brecvd )
+-			{
+-				// Graceful disconnection
+-				case 0 :
+-				{
+-					/*{
+-						CSynchronized<bool>::CAccessor sync( &_SyncConnected );
+-						sync.value() = false;
+-					}*/
+-					_Connected = false;
+-					len = total;
+-					_BytesReceived += len;
+-
+-					if ( throw_exception )
+-					{
+-						throw ESocketConnectionClosed();
+-					}
+-					return CSock::ConnectionClosed;
+-				}
+-
+-				// Socket error
+-				case SOCKET_ERROR :
+-				{
+-					len = total;
+-					_BytesReceived += len;
+-
+-					if ( throw_exception )
+-					{
+-						throw ESocket( "Unable to receive data" );
+-					}
+-					return CSock::Error;
+-				}
+-			}
+-			total += brecvd;
+-		}
++		_Connected = false;
++		if (throw_exception)
++			throw ESocketConnectionClosed();
++		return ConnectionClosed;
+ 	}
+-
+-	/*if ( _Logging )
++	if (transfer.error)
+ 	{
+-		LNETL0_DEBUG( "LNETL0: Socket %d received %d bytes", _Sock, len );
+-	}*/
+-	_BytesReceived += len;
+-	return CSock::Ok;
++		WSASetLastError(transfer.error);
++		if (transfer.status == nel_bridge::SocketStatus::WouldBlock && _NonBlocking)
++			return WouldBlock;
++		if (throw_exception)
++			throw ESocket("Unable to receive data");
++		return Error;
++	}
++	return Ok;
+ }
+ 
+ 

@@ -2,12 +2,14 @@
 
 use nel::wildcard::matches_pattern;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write,
+    ops::Bound::{Excluded, Unbounded},
     time::{Duration, Instant},
 };
 
 const RESERVATION_TIME: Duration = Duration::from_secs(300);
+const SNAPSHOT_PAGE_SIZE: usize = 200;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -58,10 +60,32 @@ struct Reservation {
     expires: Instant,
 }
 
+struct CharacterName {
+    name: Vec<u8>,
+    home: u32,
+}
+
+pub(crate) struct NameEntry<'a> {
+    pub(crate) id: u32,
+    pub(crate) home: u32,
+    pub(crate) name: &'a [u8],
+    pub(crate) account: &'a [u8],
+}
+
+pub(crate) struct NamePage<'a> {
+    pub(crate) first: bool,
+    pub(crate) last: bool,
+    pub(crate) entries: Vec<NameEntry<'a>>,
+}
+
 #[derive(Default)]
 pub(crate) struct NameRegistry {
     characters: HashMap<Vec<u8>, BTreeMap<u32, u32>>,
-    character_names: HashMap<u32, (Vec<u8>, u32)>,
+    character_names: BTreeMap<u32, CharacterName>,
+    account_names: HashMap<u32, Vec<u8>>,
+    changed: BTreeSet<u32>,
+    released: BTreeSet<u32>,
+    snapshots: HashMap<u32, Option<u32>>,
     guilds: BTreeMap<Vec<u8>, Guild>,
     guild_names: HashMap<u32, Vec<u8>>,
     reserved: HashMap<Vec<u8>, u32>,
@@ -92,8 +116,31 @@ impl NameRegistry {
         if self.character_names.contains_key(&id) || self.lookup(name, Some(home)).is_some() {
             return false;
         }
-        self.assign(name, id, home);
+        self.insert_character(name.to_vec(), name.to_ascii_lowercase(), id, home);
         true
+    }
+
+    pub(crate) fn load_legacy_character(
+        &mut self,
+        name: &[u8],
+        id: u32,
+        home: u32,
+        now: Instant,
+    ) -> bool {
+        if self.check_character(name, id.into(), home, now, false) != ResultCode::Ok {
+            return false;
+        }
+        if self.lookup(name, Some(home)) != Some(id) {
+            self.remove_character(id);
+            self.insert_character(name.to_vec(), name.to_ascii_lowercase(), id, home);
+        }
+        true
+    }
+
+    fn insert_character(&mut self, name: Vec<u8>, key: Vec<u8>, id: u32, home: u32) {
+        self.characters.entry(key).or_default().insert(home, id);
+        self.character_names
+            .insert(id, CharacterName { name, home });
     }
 
     pub(crate) fn assign(&mut self, name: &[u8], id: u32, home: u32) -> Assignment {
@@ -116,28 +163,123 @@ impl NameRegistry {
         if let Some(owner) = displaced {
             self.release(owner);
         }
-        self.release(id);
-        self.characters
-            .entry(name.clone())
-            .or_default()
-            .insert(home, id);
-        self.character_names.insert(id, (name, home));
+        self.remove_character(id);
+        self.insert_character(name.clone(), name, id, home);
+        self.released.remove(&id);
+        self.changed.insert(id);
         Assignment::Changed { displaced }
     }
 
     pub(crate) fn release(&mut self, id: u32) -> bool {
-        let Some((name, home)) = self.character_names.remove(&id) else {
+        if !self.remove_character(id) {
+            return false;
+        }
+        self.changed.remove(&id);
+        self.released.insert(id);
+        true
+    }
+
+    fn remove_character(&mut self, id: u32) -> bool {
+        let Some(record) = self.character_names.remove(&id) else {
             return false;
         };
-        let homes = self
-            .characters
-            .get_mut(&name)
-            .expect("character name index");
-        homes.remove(&home);
+        let key = record.name.to_ascii_lowercase();
+        let homes = self.characters.get_mut(&key).expect("character name index");
+        homes.remove(&record.home);
         if homes.is_empty() {
-            self.characters.remove(&name);
+            self.characters.remove(&key);
         }
         true
+    }
+
+    pub(crate) fn load_account(&mut self, id: u32, name: &[u8]) {
+        self.account_names.insert(id, name.to_vec());
+    }
+
+    fn entry<'a>(
+        accounts: &'a HashMap<u32, Vec<u8>>,
+        id: u32,
+        record: &'a CharacterName,
+    ) -> NameEntry<'a> {
+        NameEntry {
+            id,
+            home: record.home,
+            name: &record.name,
+            account: accounts.get(&(id >> 4)).map_or(&[], Vec::as_slice),
+        }
+    }
+
+    pub(crate) fn character_entry(&self, id: u32) -> Option<NameEntry<'_>> {
+        self.character_names
+            .get(&id)
+            .map(|record| Self::entry(&self.account_names, id, record))
+    }
+
+    pub(crate) fn character_entries(&self) -> impl ExactSizeIterator<Item = NameEntry<'_>> {
+        self.character_names
+            .iter()
+            .map(|(&id, record)| Self::entry(&self.account_names, id, record))
+    }
+
+    pub(crate) fn invalid_entries(&self, now: Instant) -> impl Iterator<Item = NameEntry<'_>> {
+        self.character_entries().filter(move |entry| {
+            !valid_character_format(entry.name)
+                || self.check_lowercase_character(
+                    &entry.name.to_ascii_lowercase(),
+                    entry.id.into(),
+                    entry.home,
+                    now,
+                ) != ResultCode::Ok
+        })
+    }
+
+    pub(crate) fn start_snapshot(&mut self, client: u32) {
+        self.snapshots.insert(client, None);
+    }
+
+    pub(crate) fn cancel_snapshot(&mut self, client: u32) {
+        self.snapshots.remove(&client);
+    }
+
+    pub(crate) fn has_pending_snapshots(&self) -> bool {
+        !self.snapshots.is_empty()
+    }
+
+    pub(crate) fn next_snapshot_page(&mut self, client: u32) -> Option<NamePage<'_>> {
+        let cursor = self.snapshots.get_mut(&client)?;
+        let first = cursor.is_none();
+        let mut rows = self
+            .character_names
+            .range((cursor.map_or(Unbounded, Excluded), Unbounded));
+        let entries: Vec<_> = rows
+            .by_ref()
+            .take(SNAPSHOT_PAGE_SIZE)
+            .map(|(&id, record)| Self::entry(&self.account_names, id, record))
+            .collect();
+        let last = rows.next().is_none();
+        if last {
+            self.snapshots.remove(&client);
+        } else {
+            *cursor = entries.last().map(|entry| entry.id);
+        }
+        Some(NamePage {
+            first,
+            last,
+            entries,
+        })
+    }
+
+    pub(crate) fn take_changes(&mut self) -> (BTreeSet<u32>, Vec<NameEntry<'_>>) {
+        let released = std::mem::take(&mut self.released);
+        let changed = std::mem::take(&mut self.changed)
+            .into_iter()
+            .filter_map(|id| self.character_entry(id))
+            .collect();
+        (released, changed)
+    }
+
+    pub(crate) fn account_count(&self) -> usize {
+        self.account_names.len()
     }
 
     fn expire_reservations(&mut self, now: Instant) {
@@ -190,20 +332,13 @@ impl NameRegistry {
         now: Instant,
         reserve: bool,
     ) -> ResultCode {
-        if !(3..=15).contains(&name.len()) || !name.iter().all(u8::is_ascii_alphabetic) {
+        if !valid_character_format(name) {
             return ResultCode::Invalid;
         }
         let name = name.to_ascii_lowercase();
-        if self.is_forbidden(&name) {
-            return ResultCode::Invalid;
-        }
-        if self
-            .reserved
-            .get(&name)
-            .is_some_and(|&owner| owner != slot.user)
-            || !self.character_available(&name, slot, home, now)
-        {
-            return ResultCode::Taken;
+        let result = self.check_lowercase_character(&name, slot, home, now);
+        if result != ResultCode::Ok {
+            return result;
         }
         self.expire_reservations(now);
         // Existing characters already hold their name through the ownership index.
@@ -228,6 +363,27 @@ impl NameRegistry {
                     expires: now + RESERVATION_TIME,
                 };
             }
+        }
+        ResultCode::Ok
+    }
+
+    fn check_lowercase_character(
+        &self,
+        name: &[u8],
+        slot: CharacterSlot,
+        home: u32,
+        now: Instant,
+    ) -> ResultCode {
+        if self.is_forbidden(name) {
+            return ResultCode::Invalid;
+        }
+        if self
+            .reserved
+            .get(name)
+            .is_some_and(|&owner| owner != slot.user)
+            || !self.character_available(name, slot, home, now)
+        {
+            return ResultCode::Taken;
         }
         ResultCode::Ok
     }
@@ -357,6 +513,10 @@ impl NameRegistry {
     }
 }
 
+fn valid_character_format(name: &[u8]) -> bool {
+    (3..=15).contains(&name.len()) && name.iter().all(u8::is_ascii_alphabetic)
+}
+
 fn default_name(prefix: &[u8], id: u32, check: impl Fn(&[u8]) -> (bool, bool)) -> Option<Vec<u8>> {
     const SUFFIX_COUNT: u32 = 26_u32.pow(5);
     const POLICY_ATTEMPTS: u32 = 101;
@@ -392,6 +552,101 @@ fn default_name(prefix: &[u8], id: u32, check: impl Fn(&[u8]) -> (bool, bool)) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_pages_preserve_slot_order_spelling_and_account_names() {
+        let mut names = NameRegistry::default();
+        names.load_account(0, b"Account");
+        for id in (1..=400).rev() {
+            assert!(names.load_character(b"OriginalCase", id, id));
+        }
+        names.start_snapshot(10);
+        names.start_snapshot(20);
+        for client in [10, 20] {
+            let first = names.next_snapshot_page(client).unwrap();
+            assert!(first.first && !first.last);
+            assert_eq!(
+                first.entries.iter().map(|row| row.id).collect::<Vec<_>>(),
+                (1..=200).collect::<Vec<_>>()
+            );
+            assert_eq!(first.entries[0].name, b"OriginalCase");
+            assert_eq!(first.entries[0].account, b"Account");
+            assert_eq!(first.entries[0].home, 1);
+            assert_eq!(first.entries[199].account, b"");
+            let last = names.next_snapshot_page(client).unwrap();
+            assert!(!last.first && last.last);
+            assert_eq!(
+                last.entries.iter().map(|row| row.id).collect::<Vec<_>>(),
+                (201..=400).collect::<Vec<_>>()
+            );
+            assert!(names.next_snapshot_page(client).is_none());
+        }
+        assert!(!names.has_pending_snapshots());
+        let (released, changed) = names.take_changes();
+        assert!(released.is_empty() && changed.is_empty());
+    }
+
+    #[test]
+    fn empty_snapshot_finishes_once_and_a_cancelled_client_can_reregister() {
+        let mut names = NameRegistry::default();
+        names.start_snapshot(7);
+        names.cancel_snapshot(7);
+        assert!(names.next_snapshot_page(7).is_none());
+        names.start_snapshot(7);
+        let page = names.next_snapshot_page(7).unwrap();
+        assert!(page.first && page.last && page.entries.is_empty());
+        assert!(names.next_snapshot_page(7).is_none());
+    }
+
+    #[test]
+    fn live_snapshot_and_deltas_cover_changes_on_both_sides_of_the_cursor() {
+        let mut names = NameRegistry::default();
+        for id in 1..=202 {
+            assert!(names.load_character(b"OriginalCase", id, id));
+        }
+        names.start_snapshot(10);
+        let first = names.next_snapshot_page(10).unwrap();
+        assert_eq!(first.entries.last().unwrap().id, 200);
+        assert!(names.release(9));
+        assert!(names.release(201));
+        names.assign(b"ChangedEarlier", 17, 17);
+        names.assign(b"ChangedLater", 202, 202);
+        let second = names.next_snapshot_page(10).unwrap();
+        assert!(!second.first && second.last);
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(second.entries[0].id, 202);
+        assert_eq!(second.entries[0].name, b"changedlater");
+        let (released, changed) = names.take_changes();
+        assert_eq!(released.into_iter().collect::<Vec<_>>(), vec![9, 201]);
+        assert_eq!(
+            changed.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![17, 202]
+        );
+    }
+
+    #[test]
+    fn name_deltas_coalesce_reassignments_and_evictions_and_clear_after_send() {
+        let mut names = NameRegistry::default();
+        let now = Instant::now();
+        assert!(names.load_legacy_character(b"LegacyCase", 16, 301, now));
+        assert_eq!(names.character_entry(16).unwrap().name, b"LegacyCase");
+        let (released, changed) = names.take_changes();
+        assert!(released.is_empty() && changed.is_empty());
+        names.assign(b"FirstName", 32, 301);
+        names.assign(b"SecondName", 32, 301);
+        names.assign(b"LegacyCase", 32, 301);
+        names.release(32);
+        names.assign(b"FinalName", 32, 302);
+        let (released, changed) = names.take_changes();
+        assert_eq!(released.into_iter().collect::<Vec<_>>(), vec![16]);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(
+            (changed[0].id, changed[0].home, changed[0].name),
+            (32, 302, b"finalname".as_slice())
+        );
+        let (released, changed) = names.take_changes();
+        assert!(released.is_empty() && changed.is_empty());
+    }
 
     #[test]
     fn case_insensitive_lookup_requires_an_exact_unambiguous_name() {

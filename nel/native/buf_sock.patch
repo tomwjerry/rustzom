@@ -1,0 +1,46 @@
+diff --git a/buf_sock.cpp b/buf_sock.cpp
+index d0b71a97f..e5fedbaf9 100644
+--- a/buf_sock.cpp
++++ b/buf_sock.cpp
+@@ -18,6 +18,7 @@
+ // along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ 
+ #include "stdnet.h"
++#include "network_bridge.h"
+ 
+ #include "nel/misc/hierarchical_timer.h"
+ #include "nel/misc/variable.h"
+@@ -161,10 +162,10 @@ bool CBufSock::flush( uint *nbBytesRemaining )
+ 		while ( ! SendFifo.empty() && ( _ReadyToSendBuffer.empty() || (_ReadyToSendBuffer.size() +size < MaxTCPPacketSize) ) )
+ 		{
+ 			// Compute the size and add it into the beginning of the buffer
+-			netlen = htonl( (TBlockSize)size );
++			netlen = nel_bridge::nel_encode_frame_length(size);
+ 			uint32 oldBufferSize = _ReadyToSendBuffer.size();
+ 			_ReadyToSendBuffer.resize (oldBufferSize+sizeof(TBlockSize)+size);
+-			*(TBlockSize*)&(_ReadyToSendBuffer[oldBufferSize])=netlen;
++			memcpy(&_ReadyToSendBuffer[oldBufferSize], &netlen, sizeof(netlen));
+ 			//nldebug( "O-%u %u+L%u (0x%x)", Sock->descriptor(), oldBufferSize, size, size );
+ 
+ 
+@@ -441,18 +442,14 @@ bool CNonBlockingBufSock::receivePart( uint32 nbExtraBytes )
+ 		{
+ 			if ( _Length != 0 )
+ 			{
+-				_Length = ntohl( _Length );
+-				//nldebug( "I-%u L%u (0x%x) a%u", Sock->descriptor(), _Length, _Length, actuallen );
+-
+-				// Test size limit
+-				if ( _Length > _MaxExpectedBlockSize )
++				if (!nel_bridge::nel_decode_frame_length(_Length, _MaxExpectedBlockSize, &_Length))
+ 				{
+ 					nlwarning( "LNETL1: Socket %s received header length %u exceeding max expected %u... Disconnecting", asString().c_str(), _Length, _MaxExpectedBlockSize );
+ 					throw ESocket( toString( "Received length %u exceeding max expected %u from %s", _Length, _MaxExpectedBlockSize, Sock->remoteAddr().asString().c_str() ).c_str(), false );
+ 				}
+ 
+ 				_NowReadingBuffer = true;
+-				_ReceiveBuffer.resize( _Length + nbExtraBytes );
++				_ReceiveBuffer.resize(static_cast<size_t>(_Length) + nbExtraBytes);
+ 			}
+ 			else
+ 			{

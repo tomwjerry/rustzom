@@ -65,6 +65,7 @@ try {
         Invoke-FixtureSql ("USE ring_fixture;`n" + [IO.File]::ReadAllText($migration.FullName)) | Out-Null
     }
     $seed = @'
+INSERT INTO nel_fixture.user (UId,Login,Privilege) VALUES (17,'FixtureAccount',':GM:');
 USE ring_fixture;
 INSERT INTO ring_users (user_id,user_name) VALUES (17,'FixtureAccount'),(18,'SecondAccount');
 INSERT INTO characters (char_id,char_name,user_id,home_mainland_session_id,creation_date,last_played_date)
@@ -74,8 +75,13 @@ VALUES (272,'FixtureCsr',17,301,'2026-01-02 00:01:00','2026-01-02 00:02:00'),
        (288,'fixturename',18,302,'2026-01-02 00:01:00','2026-01-02 00:02:00');
 INSERT INTO sessions (session_id,state,title,description,plan_date,start_date)
 VALUES (401,'ss_open', CONCAT('A',CHAR(39),'B',CHAR(92),CONVERT(0xF09F8C8D USING utf8mb4)),
-        'Fixture session','2026-01-02 00:00:00','2026-01-02 03:04:05');
+        'Fixture session','2026-01-02 00:00:00','2026-01-02 03:04:05'),
+       (402,'ss_locked','Previously locked','Fixture session','2026-01-02 00:00:00','2026-01-02 03:04:05'),
+       (403,'ss_planned','Future session','Fixture session','2026-01-02 00:00:00','2026-01-02 03:04:05'),
+       (404,'ss_closed','Past session','Fixture session','2026-01-02 00:00:00','2026-01-02 03:04:05');
 '@
+    $nelSchema = [IO.File]::ReadAllText((Join-Path $SqlDirectory 'nel_00001.sql'))
+    Invoke-FixtureSql ("USE nel_fixture;" + [Environment]::NewLine + $nelSchema) | Out-Null
     Invoke-FixtureSql $seed | Out-Null
 
     [IO.File]::WriteAllText((Join-Path $run.FullName 'invalid_entity_names.txt'), 'Forbidden*')
@@ -100,8 +106,16 @@ StartCommands = {
     "moduleManager.createModule EntityLocator el $ring $nel",
     "moduleManager.createModule MailForumNotifierFwd mfnfwd web(port=$mailPort) $ring",
     "moduleManager.createModule ChatUnifierServer cus $ring",
+    "el.simCharConn (111:0:0:0) 301",
+    "el.listCharacters",
     "renamePlayer (110:0:0:0) FM.fIXTuREnAMe ReservedName",
     "renamePlayer (110:0:0:0) FM.fIXTuREnAMe FixtureRenamed",
+    "el.listCharacters",
+    "el.simCharConn 273 302",
+    "el.simCharDisconn 273 301",
+    "el.listCharacters",
+    "el.simCharDisconn 273 302",
+    "el.listCharacters",
     "cs.dump",
     "cs.dump all",
     "moduleManager.dump"
@@ -130,6 +144,10 @@ StartCommands = {
     if ($session -cne 'ss_locked,4127425CF09F8C8D,2026-01-02 00:00:00,2026-01-02 03:04:05') {
         throw "Session reload and update changed unexpected data. Logs in $run"
     }
+    $sessionStates = @(Invoke-FixtureSql "SELECT state FROM ring_fixture.sessions WHERE session_id BETWEEN 401 AND 404 ORDER BY session_id;")
+    if (($sessionStates -join ',') -cne 'ss_locked,ss_locked,ss_planned,ss_closed') {
+        throw "Unexpected session states after startup recovery. Logs in $run"
+    }
     $characterNames = @(Invoke-FixtureSql 'SELECT char_name FROM ring_fixture.characters ORDER BY char_id;')
     if ($characterNames.Count -ne 4 -or $characterNames[0] -cne 'FixtureCsr' -or
         $characterNames[1] -cne 'FixtureRenamed' -or $characterNames[2] -cnotmatch '^Default[a-z]{5}$' -or
@@ -141,8 +159,22 @@ StartCommands = {
         $trace -cnotmatch "char_id 288\) : Name 'fixturename' on session 302") {
         throw "CharacterSynchronisation did not report the expected name registry. Logs in $run"
     }
+    $presenceCounts = [regex]::Matches($trace, 'Listing (\d+) connected characters') |
+        ForEach-Object { $_.Groups[1].Value }
+    if (($presenceCounts -join ',') -cne '1,1,1,0' -or
+        $trace -cnotmatch "Character 273 'fixturename\(fixture mainland\)' \[17:1\] connected on shard 301" -or
+        $trace -cnotmatch "Character 273 'fixturerenamed\(fixture mainland\)' \[17:1\] connected on shard 301" -or
+        $trace -cnotmatch "Character 273 'fixturerenamed\(fixture mainland\)' \[17:1\] connected on shard 302" -or
+        $trace -cnotmatch 'character 273 is connected to shard 302, ignoring disconnect from shard 301') {
+        throw "Entity Locator did not preserve the character's name and presence through the shard transfer. Logs in $run"
+    }
+    $lastPlayed = Invoke-FixtureSql "SELECT last_played_date FROM ring_fixture.characters WHERE char_id=273;"
+    if (!$lastPlayed -or $lastPlayed -in @('2026-01-02 00:02:00', '0000-00-00 00:00:00')) {
+        throw "Entity Locator did not record the last played date. Logs in $run"
+    }
     Write-Host 'All six modules initialized over Rust MySQL. The session update preserved UTF-8, escaping and DATETIME fields.'
     Write-Host 'Shard Unifier loaded legacy name files, replaced a forbidden name, and persisted a case-insensitive mainland-scoped rename.'
+    Write-Host 'Entity Locator tracked an online rename and shard transfer, ignored the stale disconnect, and cleared presence on logout.'
 } finally {
     if (!$server.HasExited) {
         try {

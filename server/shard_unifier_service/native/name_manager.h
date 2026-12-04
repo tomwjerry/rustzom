@@ -11,7 +11,6 @@
 #include "game_share/character_sync_itf.h"
 
 #include <map>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -24,27 +23,6 @@ class CNameManager : public NLMISC::ICommandsHandler
     friend class CHARSYNC::CCharacterSync;
 
 public:
-    using TCharId = uint32;
-
-    struct TCharSlot
-    {
-        uint32 UserId;
-        uint8 CharIndex;
-
-        TCharSlot() : TCharSlot(0xffff, 0xff) {}
-        TCharSlot(uint32 userId, uint8 charIndex) : UserId(userId), CharIndex(charIndex) {}
-        TCharSlot(uint32 charId) : TCharSlot(charId >> 4, uint8(charId & 0xf)) {}
-        uint32 getCharId() const { return (UserId << 4) + CharIndex; }
-        bool operator<(const TCharSlot &other) const
-        {
-            return UserId < other.UserId || (UserId == other.UserId && CharIndex < other.CharIndex);
-        }
-        bool operator==(const TCharSlot &other) const
-        {
-            return UserId == other.UserId && CharIndex == other.CharIndex;
-        }
-    };
-
     CNameManager();
     ~CNameManager();
     CNameManager(const CNameManager &) = delete;
@@ -63,33 +41,14 @@ public:
     bool assignGuildName(uint32 shard, uint32 guild, const ucstring &name);
     std::string getGuildName(uint32 guild) const;
     void releaseGuildName(uint32 shard, uint32 guild);
+    void startSnapshot(uint32 client);
+    void cancelSnapshot(uint32 client);
+    bool hasPendingSnapshots() const;
+    bool nextSnapshotPage(uint32 client, bool &first, bool &last, std::vector<CHARSYNC::TNameEntry> &entries);
+    void takeNameChanges(std::vector<uint32> &released, std::vector<CHARSYNC::TNameEntry> &changed);
 
 private:
-    struct TFullName
-    {
-        std::string Name;
-        TSessionId HomeSessionId;
-    };
-
-    // CharacterSynchronisation reads this slot-ordered view to send the
-    // existing paginated entity translator snapshot and incremental messages.
-    struct TNamesIndex
-    {
-        using TBToAMap = std::map<TCharSlot, TFullName>;
-        TBToAMap Slots;
-        const TBToAMap &getBToAMap() const { return Slots; }
-        const TFullName *getA(TCharSlot slot) const
-        {
-            const auto it = Slots.find(slot);
-            return it == Slots.end() ? nullptr : &it->second;
-        }
-    };
-
     RustNameRegistry *_Registry;
-    TNamesIndex _Names;
-    std::map<uint32, std::string> _AccountNames;
-    std::set<TCharId> _ChangedNames;
-    std::set<TCharId> _ReleasedNames;
     MSW::CConnection *_Database = nullptr;
 
     bool loadAccountNamesFromTxt();

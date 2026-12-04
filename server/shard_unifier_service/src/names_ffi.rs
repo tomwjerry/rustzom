@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::names::{Assignment, CharacterSlot, GuildRegistration, NameRegistry, ResultCode};
+use crate::names::{
+    Assignment, CharacterSlot, GuildRegistration, NameEntry, NameRegistry, ResultCode,
+};
 use nel::{Bytes, TextSink, emit_text};
 use std::{ffi::c_void, time::Instant};
 
@@ -9,7 +11,28 @@ enum AssignmentStatus {
     Rejected = 0,
     Unchanged = 1,
     Changed = 2,
-    Displaced = 3,
+}
+
+type NameSink = extern "C" fn(*mut c_void, u32, u32, Bytes, Bytes);
+type ReleasedSink = extern "C" fn(*mut c_void, u32);
+
+#[repr(C)]
+struct NameCounts {
+    characters: usize,
+    accounts: usize,
+    guilds: usize,
+    reserved: usize,
+    forbidden: usize,
+}
+
+fn emit_name(sink: NameSink, context: *mut c_void, entry: NameEntry<'_>) {
+    sink(
+        context,
+        entry.id,
+        entry.home,
+        entry.name.into(),
+        entry.account.into(),
+    );
 }
 
 // Each CharacterSynchronisation module owns one handle. NeL serializes calls
@@ -17,6 +40,105 @@ enum AssignmentStatus {
 #[unsafe(no_mangle)]
 extern "C" fn su_names_new() -> *mut NameRegistry {
     Box::into_raw(Box::new(NameRegistry::default()))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn su_names_load_account(registry: &mut NameRegistry, id: u32, name: Bytes) {
+    registry.load_account(id, unsafe { name.as_slice() });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn su_names_load_legacy(
+    registry: &mut NameRegistry,
+    name: Bytes,
+    id: u32,
+    home: u32,
+) -> bool {
+    registry.load_legacy_character(unsafe { name.as_slice() }, id, home, Instant::now())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn su_names_character(
+    registry: &NameRegistry,
+    id: u32,
+    context: *mut c_void,
+    sink: NameSink,
+) -> bool {
+    if let Some(entry) = registry.character_entry(id) {
+        emit_name(sink, context, entry);
+        true
+    } else {
+        false
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn su_names_visit_characters(
+    registry: &NameRegistry,
+    invalid_only: bool,
+    context: *mut c_void,
+    sink: NameSink,
+) {
+    if invalid_only {
+        for entry in registry.invalid_entries(Instant::now()) {
+            emit_name(sink, context, entry);
+        }
+    } else {
+        for entry in registry.character_entries() {
+            emit_name(sink, context, entry);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn su_names_start_snapshot(registry: &mut NameRegistry, client: u32) {
+    registry.start_snapshot(client);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn su_names_cancel_snapshot(registry: &mut NameRegistry, client: u32) {
+    registry.cancel_snapshot(client);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn su_names_has_snapshots(registry: &NameRegistry) -> bool {
+    registry.has_pending_snapshots()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn su_names_snapshot_page(
+    registry: &mut NameRegistry,
+    client: u32,
+    first: &mut bool,
+    last: &mut bool,
+    context: *mut c_void,
+    sink: NameSink,
+) -> bool {
+    let Some(page) = registry.next_snapshot_page(client) else {
+        return false;
+    };
+    *first = page.first;
+    *last = page.last;
+    for entry in page.entries {
+        emit_name(sink, context, entry);
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn su_names_take_changes(
+    registry: &mut NameRegistry,
+    context: *mut c_void,
+    release: ReleasedSink,
+    change: NameSink,
+) {
+    let (released, changed) = registry.take_changes();
+    for id in released {
+        release(context, id);
+    }
+    for entry in changed {
+        emit_name(change, context, entry);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -59,7 +181,6 @@ unsafe extern "C" fn su_names_assign(
     id: u32,
     home: u32,
     force: bool,
-    displaced: &mut u32,
 ) -> AssignmentStatus {
     let name = unsafe { name.as_slice() };
     if !force
@@ -69,13 +190,7 @@ unsafe extern "C" fn su_names_assign(
     }
     match registry.assign(name, id, home) {
         Assignment::Unchanged => AssignmentStatus::Unchanged,
-        Assignment::Changed { displaced: None } => AssignmentStatus::Changed,
-        Assignment::Changed {
-            displaced: Some(id),
-        } => {
-            *displaced = id;
-            AssignmentStatus::Displaced
-        }
+        Assignment::Changed { .. } => AssignmentStatus::Changed,
     }
 }
 
@@ -164,11 +279,13 @@ extern "C" fn su_names_guild_file(registry: &NameRegistry, context: *mut c_void,
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn su_names_counts(
-    registry: &NameRegistry,
-    guilds: &mut usize,
-    reserved: &mut usize,
-    forbidden: &mut usize,
-) {
-    [*guilds, *reserved, *forbidden] = registry.counts();
+extern "C" fn su_names_counts(registry: &NameRegistry, counts: &mut NameCounts) {
+    let [guilds, reserved, forbidden] = registry.counts();
+    *counts = NameCounts {
+        characters: registry.character_entries().len(),
+        accounts: registry.account_count(),
+        guilds,
+        reserved,
+        forbidden,
+    };
 }

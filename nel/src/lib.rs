@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod naming;
+mod naming_ffi;
+mod network_ffi;
+#[cfg(windows)]
+pub mod transport;
+#[cfg(windows)]
+mod transport_ffi;
 pub mod wildcard;
 pub mod wire;
 

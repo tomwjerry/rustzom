@@ -50,6 +50,51 @@ foreach(input IN ITEMS "${RYZOM_SOURCE_DIR}/nel/include/nel/net/service.h"
     endif()
 endforeach()
 
+function(native_adapter source patch directory output)
+    # Apply each adapter patch to a build-directory copy of its upstream module.
+    set(patch "${CMAKE_CURRENT_SOURCE_DIR}/${patch}")
+    set(directory "${CMAKE_CURRENT_BINARY_DIR}/${directory}")
+    get_filename_component(name "${source}" NAME)
+    set(generated "${directory}/${name}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${source}" "${patch}")
+    file(MAKE_DIRECTORY "${directory}")
+    file(READ "${source}" upstream)
+    string(REPLACE "\r\n" "\n" upstream "${upstream}")
+    file(WRITE "${generated}" "${upstream}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
+        "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
+        "${GIT_EXECUTABLE}" apply --no-index --ignore-space-change "${patch}"
+        WORKING_DIRECTORY "${directory}"
+        COMMAND_ERROR_IS_FATAL ANY)
+    set(${output} "${generated}" PARENT_SCOPE)
+endfunction()
+
+find_package(Git REQUIRED)
+set(nel_net "${RYZOM_SOURCE_DIR}/nel/src/net")
+set(nel_network_sources)
+foreach(module IN ITEMS sock listen_sock buf_sock unified_network)
+    native_adapter("${nel_net}/${module}.cpp" "nel/native/${module}.patch" nel-network-source source)
+    list(APPEND nel_network_sources "${source}")
+endforeach()
+
+# These objects replace the corresponding NeL static-library members for the
+# Rust-backed services. The upstream checkout and other executables are separate.
+add_library(nel_network_adapter OBJECT ${nel_network_sources} nel/native/naming_client.cpp)
+set_property(TARGET nel_network_adapter PROPERTY MSVC_RUNTIME_LIBRARY "${msvc_runtime}")
+target_compile_features(nel_network_adapter PRIVATE cxx_std_17)
+target_compile_options(nel_network_adapter PRIVATE /utf-8 /EHsc)
+target_compile_definitions(nel_network_adapter PRIVATE
+    WIN32 _WINDOWS UNICODE _UNICODE HAVE_CONFIG_H HAVE_X86 HAVE_X64 HAVE_X86_64
+    NL_HAS_SSE2 NL_HAS_SSE3 _CRT_SECURE_NO_WARNINGS ${nel_defines})
+target_include_directories(nel_network_adapter PRIVATE
+    nel/native
+    "${nel_net}"
+    "${RYZOM_SOURCE_DIR}/nel/include"
+    "${RYZOM_BUILD_DIR}"
+    "${vcpkg}/include"
+)
+
 find_program(CARGO cargo REQUIRED)
 set(rust_target "${CMAKE_CURRENT_BINARY_DIR}/cargo")
 set(rust_lib "${rust_target}/x86_64-pc-windows-msvc/release/ryzom_admin_service.lib")
@@ -91,7 +136,7 @@ target_include_directories(ryzom_admin_service PRIVATE
     "${vcpkg}/include"
 )
 target_link_libraries(ryzom_admin_service PRIVATE
-    "${rust_lib}" ${native_libraries}
+    nel_network_adapter "${rust_lib}" ${native_libraries}
     winmm dbghelp kernel32 user32 gdi32 winspool shell32 ole32 oleaut32 uuid comdlg32 advapi32
     ws2_32 bcrypt ntdll userenv
 )
@@ -159,7 +204,7 @@ function(add_rust_shard_service name)
         "${vcpkg}/include/mysql"
     )
     target_link_libraries("${target}" PRIVATE
-        "${service_lib}" ${native_libraries} ${shard_native_libraries}
+        nel_network_adapter "${service_lib}" ${native_libraries} ${shard_native_libraries}
         winmm dbghelp kernel32 user32 gdi32 winspool shell32 ole32 oleaut32 uuid comdlg32 advapi32
         ws2_32 bcrypt ntdll userenv
     )
@@ -195,18 +240,21 @@ endif()
 
 if(RYZOM_BUILD_SHARD_UNIFIER_SERVICE)
     set(su_cpp "${RYZOM_SOURCE_DIR}/ryzom/server/src/shard_unifier_service")
+    set(su_adapter server/shard_unifier_service/native)
+    native_adapter("${su_cpp}/character_sync.cpp" "${su_adapter}/character_sync.patch" shard-unifier-source su_sync_source)
+    native_adapter("${su_cpp}/ring_session_manager.cpp" "${su_adapter}/ring_session_manager.patch" shard-unifier-source su_session_source)
     add_rust_shard_service(shard_unifier_service
         server/shard_unifier_service/native/chat_unifier.cpp
+        server/shard_unifier_service/native/entity_locator.cpp
         server/shard_unifier_service/native/mysql_compat.cpp
         server/shard_unifier_service/native/name_manager.cpp
         server/shard_unifier_service/native/shard_access.cpp
-        "${su_cpp}/character_sync.cpp"
+        "${su_sync_source}"
         "${su_cpp}/database_mapping.cpp"
-        "${su_cpp}/entity_locator.cpp"
         "${su_cpp}/login_service.cpp"
         "${su_cpp}/mail_forum_notfier_fwd.cpp"
         "${su_cpp}/nel_database_mapping.cpp"
-        "${su_cpp}/ring_session_manager.cpp"
+        "${su_session_source}"
         "${su_cpp}/shard_unifier_service.cpp"
         # Use the current implementations when the quickstart libraries predate
         # character rename forwarding and ring column size checks.
@@ -216,10 +264,11 @@ if(RYZOM_BUILD_SHARD_UNIFIER_SERVICE)
     )
     # CharacterSynchronisation keeps the upstream module and uses the Rust-backed
     # name manager's interface for its entity translator messages.
-    set_property(SOURCE "${su_cpp}/character_sync.cpp" APPEND PROPERTY COMPILE_OPTIONS
+    set_property(SOURCE "${su_sync_source}" APPEND PROPERTY COMPILE_OPTIONS
         "/FI${CMAKE_CURRENT_SOURCE_DIR}/server/shard_unifier_service/native/name_manager.h")
     target_compile_options(ryzom_shard_unifier_service PRIVATE /bigobj)
-    target_include_directories(ryzom_shard_unifier_service PRIVATE "${vcpkg}/include/libxml2")
+    target_include_directories(ryzom_shard_unifier_service PRIVATE
+        server/shard_unifier_service/native "${vcpkg}/include/libxml2")
     add_custom_command(TARGET ryzom_shard_unifier_service POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${vcpkg}${vcpkg_subdir}/bin/libxml2.dll"

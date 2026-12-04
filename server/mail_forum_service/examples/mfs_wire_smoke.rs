@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use nel::wire::{BinaryReader, BinaryWriter, FrameCodec, Message, MessageKind, StreamFormat};
+use nel::wire::{
+    BinaryReader, BinaryWriter, FrameCodec, Message, MessageKind, PeerIdentification, StreamFormat,
+};
 use std::{
     env, fs,
-    io::{self, BufReader},
+    io::{self, BufReader, Write},
     net::{Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     thread,
@@ -35,24 +37,46 @@ impl Fixture {
         })
     }
 
-    fn send(&mut self, name: &[u8], body: &BinaryWriter) -> io::Result<()> {
+    fn send(&mut self, name: &[u8], body: &[u8], format: StreamFormat) -> io::Result<()> {
         let envelope = Message {
             packet_number: 123,
             kind: MessageKind::OneWay,
-            format: StreamFormat::Binary,
+            format,
             name,
-            payload: body.as_slice(),
+            payload: body,
         };
         self.codec.write(self.stream.get_mut(), &envelope.encode()?)
     }
 
-    fn identify_as_egs(&mut self) -> io::Result<()> {
-        let mut body = BinaryWriter::default();
-        body.write_string(b"EGS")?;
-        body.write_u16(0);
-        body.write_u8(0);
-        body.write_bool(true);
-        self.send(b"UN_SIDENT", &body)
+    fn open_from_text_fragments(&mut self) -> io::Result<()> {
+        let payload = Message {
+            packet_number: 123,
+            kind: MessageKind::OneWay,
+            format: StreamFormat::Text,
+            name: b"OPEN_SESSION",
+            payload: b"901 5 Alice 13 fixture token ",
+        }
+        .encode()?;
+        let mut frame = Vec::new();
+        self.codec.write(&mut frame, &payload)?;
+        let stream = self.stream.get_mut();
+        stream.set_nodelay(true)?;
+        for fragment in [&frame[..2], &frame[2..11], &frame[11..]] {
+            stream.write_all(fragment)?;
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    fn identify_as_egs(&mut self, format: StreamFormat) -> io::Result<()> {
+        let body = PeerIdentification {
+            service_name: b"EGS",
+            service_id: 0,
+            connection_index: 0,
+            external: true,
+        }
+        .encode(format)?;
+        self.send(b"UN_SIDENT", &body, format)
     }
 
     fn request(&mut self, operation: &[u8], name: &[u8], extra: Option<&[u8]>) -> io::Result<()> {
@@ -62,7 +86,7 @@ impl Fixture {
         if let Some(extra) = extra {
             body.write_string(extra)?;
         }
-        self.send(operation, &body)
+        self.send(operation, body.as_slice(), StreamFormat::Binary)
     }
 
     fn expect_notice(&mut self, sender: Option<&[u8]>) -> io::Result<()> {
@@ -114,12 +138,12 @@ fn run_fixture(port: u16, directory: &Path) -> io::Result<()> {
     let incoming = directory.join("www/incoming");
 
     let mut peer = Fixture::connect(port)?;
-    peer.identify_as_egs()?;
-    peer.request(b"OPEN_SESSION", b"Alice", Some(b"fixture-token"))?;
+    peer.identify_as_egs(StreamFormat::Text)?;
+    peer.open_from_text_fragments()?;
     peer.expect_notice(None)?;
     let session = alice.join("session");
     wait_for(
-        || fs::read(&session).is_ok_and(|bytes| bytes == b"fixture-token\n"),
+        || fs::read(&session).is_ok_and(|bytes| bytes == b"fixture token\n"),
         "session cookie differs from the original format",
     )?;
     assert!(!alice.join("new_mails").exists());
@@ -154,6 +178,10 @@ fn run_fixture(port: u16, directory: &Path) -> io::Result<()> {
     assert!(!guild.exists());
     assert!(!beatrice.exists());
 
+    // Drop the first connection before routing the spool notification.
+    drop(peer);
+    let mut peer = Fixture::connect(port)?;
+    peer.identify_as_egs(StreamFormat::Binary)?;
     fs::write(incoming.join("partial"), b"shard=901 to=Alice from=Bob")?;
     fs::write(incoming.join("invalid"), b"bad data $$$$")?;
     fs::write(incoming.join("valid"), b"shard=901 to=Alice from=Bob\n$$$$")?;
